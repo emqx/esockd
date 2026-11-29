@@ -205,6 +205,13 @@ init([]) ->
                type => worker,
                modules => [esockd_server]
               },
+    PeerStats = #{id => esockd_peer_stats,
+                  start => {esockd_peer_stats, start_link, []},
+                  restart => permanent,
+                  shutdown => 5000,
+                  type => worker,
+                  modules => [esockd_peer_stats]
+                 },
     ProxyDB = #{id => esockd_udp_proxy_db,
                 start => {esockd_udp_proxy_db, start_link, []},
                 restart => permanent,
@@ -212,4 +219,4 @@ init([]) ->
                 type => worker,
                 modules => [esockd_udp_proxy_db]
                },
-    {ok, {SupFlags, [Limiter, Server, ProxyDB]}}.
+    {ok, {SupFlags, [Limiter, Server, PeerStats, ProxyDB]}}.

@@ -164,6 +164,44 @@ in the tarpit. The number held right now:
 The tarpit applies to `tcp`, `ssl` and `tcpsocket` listeners, not to `dtls`.
 At present it holds only sockets refused by the rate limit.
 
+### Connections per source address
+
+`esockd:get_stats/1` counts all sockets of a listener together. To find which
+source addresses use up the rate limit, count them by peer address for a
+short time:
+
+    ok = esockd:start_peer_stats({echo, 5000}, #{duration => 60000}).
+    %% ... 60 seconds later, or at any time while it runs:
+    {ok, #{state := stopped, peers := Peers}} = esockd:get_peer_stats({echo, 5000}).
+    %% Peers = #{{198,51,100,7} => #{accepted => 3, closed_rate_limited => 410}, ...}
+    ok = esockd:clear_peer_stats({echo, 5000}).
+
+Each accepted socket is counted once under its peer IP address, with the
+same tag as in `esockd:get_stats/1`: `accepted`, `closed_rate_limited`,
+`closed_rate_limited_tarpit`, `closed_early` and so on. A socket whose address
+cannot be read, because the client already closed it, is counted under
+`undefined`.
+
+- The collection stops by itself after `duration` ms (default 60000).
+  `esockd:stop_peer_stats/1` stops it earlier. The data is kept until the next
+  start or `esockd:clear_peer_stats/1`.
+- `max_entries` (default 100000) caps the rows, one per address and tag.
+  A row uses about 130 bytes for IPv4, so the default is about 12 MB. When the
+  table is full, new addresses are counted in `overflow`, by tag.
+- When no collection runs, the cost is one ets lookup per accepted socket.
+  While it runs, the acceptor also reads the peer address of each socket.
+
+A protocol layer can count its own outcomes for the same address, for
+example a client it rejects after the CONNECT packet, or the real client
+address from a proxy protocol header. This does nothing when no collection
+runs:
+
+    ok = esockd:inc_peer_stats({echo, 5000}, PeerIp, banned).
+
+With proxy protocol, the acceptor sees the address of the proxy, not of the
+client. Peer stats apply to `tcp`, `ssl` and `tcpsocket` listeners, not to
+`dtls` or `udp`.
+
 ### Close a listener
 
     esockd:close(echo, 5000).

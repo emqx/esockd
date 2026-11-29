@@ -159,18 +159,21 @@ handle_info(Type, Content, State, _D) ->
     keep_state_and_data.
 
 handle_accepted(Sock, waiting, D = #d{conn_limiter = Limiter}) ->
+    %% Read the peer address first: the socket can be closed below.
+    Peer = peer_stats_peer(D, Sock),
     case esockd_generic_limiter:consume(1, Limiter) of
         {ok, NLimiter} ->
             ND = D#d{conn_limiter = NLimiter},
-            _ = handle_socket(Sock, ND),
+            ok = count(ND, Peer, handle_socket(Sock, ND)),
             enter_waiting(ND);
         {pause, PauseTime, NLimiter} ->
-            _ = inc_stats(D, refuse(D, Sock)),
+            ok = count(D, Peer, refuse(D, Sock)),
             ND = D#d{conn_limiter = NLimiter},
             enter_suspending(ND, PauseTime)
     end;
 handle_accepted(Sock, suspending, D) ->
-    _ = inc_stats(D, refuse(D, Sock)),
+    Peer = peer_stats_peer(D, Sock),
+    ok = count(D, Peer, refuse(D, Sock)),
     {next_state, suspending, D, {next_event, internal, accept}}.
 
 enter_waiting(D) ->
@@ -182,6 +185,7 @@ enter_suspending(D, Timeout) ->
                {{timeout, cooldown}, Timeout, begin_waiting}],
     {next_state, suspending, D, Actions}.
 
+%% Returns the stats tag.
 handle_socket(
     Sock,
     D = #d{
@@ -194,21 +198,20 @@ handle_socket(
         {ok, TransportMod, NSock} ->
             case start_connection(ConnSup, TransportMod, NSock, UpgradeFuns) of
                 {ok, _Pid} ->
-                    %% Inc accepted stats.
-                    inc_stats(D, accepted);
+                    accepted;
                 ignore ->
                     close(D, NSock),
-                    inc_stats(D, ignore);
+                    ignore;
                 {error, Reason} ->
                     maybe_log_start_error(Reason, D),
                     maybe_close(D, NSock, Reason),
-                    inc_stats(D, Reason)
+                    Reason
             end;
         {error, Reason} ->
             %% the socket became invalid before
             %% starting the owner process
             maybe_close(D, Sock, Reason),
-            inc_stats(D, Reason)
+            Reason
     end.
 
 terminate(normal, _StateName, _) ->
@@ -310,6 +313,30 @@ format_sockname(#d{modctx = {Mod, Ctx}}) ->
 inc_stats(#d{listener_ref = ListenerRef}, Tag) ->
     _ = esockd_server:inc_stats(ListenerRef, counter(Tag), 1),
     ok.
+
+%% Count one accepted socket in the listener stats, and by its peer address
+%% when a peer stats collection runs.
+count(D, Peer, Tag) ->
+    ok = inc_stats(D, Tag),
+    case Peer of
+        undefined -> ok;
+        {Entry, Ip} -> esockd_peer_stats:inc_entry(Entry, Ip, counter(Tag))
+    end.
+
+%% `undefined' when no peer stats collection runs for the listener: then
+%% the cost is one ets lookup, and the peer address is not read.
+%% A socket whose peer address cannot be read (the client already closed
+%% it) is counted under `undefined', so the totals match the stats.
+peer_stats_peer(#d{listener_ref = ListenerRef, modctx = {Mod, _}}, Sock) ->
+    case esockd_peer_stats:lookup(ListenerRef) of
+        undefined ->
+            undefined;
+        Entry ->
+            case Mod:peer_ip(Sock) of
+                {ok, Ip} -> {Entry, Ip};
+                {error, _} -> {Entry, undefined}
+            end
+    end.
 
 counter(accepted) -> ?ARG_ACCEPTED;
 counter(emfile) -> ?ARG_CLOSED_SYS_LIMIT;

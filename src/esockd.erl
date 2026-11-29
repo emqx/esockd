@@ -70,6 +70,14 @@
 
 -export([get_tarpit_count/1]).
 
+%% Per-source-address counts, collected on request
+-export([ start_peer_stats/2
+        , stop_peer_stats/1
+        , get_peer_stats/1
+        , clear_peer_stats/1
+        , inc_peer_stats/3
+        ]).
+
 %% Allow, Deny API
 -export([ get_access_rules/1
         , allow/2
@@ -346,6 +354,37 @@ get_shutdown_count({Proto, ListenOn}) when is_atom(Proto) ->
 get_tarpit_count({Proto, ListenOn}) when is_atom(Proto) ->
     esockd_tarpit:count(
       esockd_server:get_listener_prop({Proto, fixaddr(ListenOn)}, tarpit)).
+
+%% @doc Start counting accepted sockets by peer address and outcome, for
+%% `duration' ms (default 60000), in at most `max_entries' rows (default
+%% 100000). Earlier data of the listener is discarded. See esockd_peer_stats.
+-spec(start_peer_stats({atom(), listen_on()}, esockd_peer_stats:opts())
+      -> ok | {error, already_running | {invalid_opts, term()}}).
+start_peer_stats({Proto, ListenOn}, Opts) when is_atom(Proto) ->
+    esockd_peer_stats:start({Proto, fixaddr(ListenOn)}, Opts).
+
+%% @doc Stop counting. The data is kept for get_peer_stats/1.
+-spec(stop_peer_stats({atom(), listen_on()}) -> ok).
+stop_peer_stats({Proto, ListenOn}) when is_atom(Proto) ->
+    esockd_peer_stats:stop({Proto, fixaddr(ListenOn)}).
+
+%% @doc Read the counts of the running or the last collection.
+-spec(get_peer_stats({atom(), listen_on()})
+      -> {ok, esockd_peer_stats:result()} | {error, not_found}).
+get_peer_stats({Proto, ListenOn}) when is_atom(Proto) ->
+    esockd_peer_stats:collect({Proto, fixaddr(ListenOn)}).
+
+%% @doc Stop counting and delete the data.
+-spec(clear_peer_stats({atom(), listen_on()}) -> ok).
+clear_peer_stats({Proto, ListenOn}) when is_atom(Proto) ->
+    esockd_peer_stats:clear({Proto, fixaddr(ListenOn)}).
+
+%% @doc Count one event with a caller's own tag for a peer address, for
+%% example a client the protocol layer rejected. Does nothing when no
+%% collection runs.
+-spec(inc_peer_stats({atom(), listen_on()}, inet:ip_address(), atom()) -> ok).
+inc_peer_stats({Proto, ListenOn}, PeerIp, Tag) when is_atom(Proto) ->
+    esockd_peer_stats:inc({Proto, fixaddr(ListenOn)}, PeerIp, Tag).
 
 %% @doc Get access rules
 -spec(get_access_rules({atom(), listen_on()}) -> [esockd_access:rule()]).
