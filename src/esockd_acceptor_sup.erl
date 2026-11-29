@@ -24,6 +24,7 @@
 -export([ start_acceptors/2
         , start_acceptor/2
         , count_acceptors/1
+        , acceptors/1
         , check_options/2
         ]).
 
@@ -90,6 +91,11 @@ start_acceptors(ListenerRef, LSock) ->
 -spec(start_acceptor(pid(), inet:socket()) -> {ok, pid()} | {error, term()}).
 start_acceptor(AcceptorSup, LSock) ->
     supervisor:start_child(AcceptorSup, [LSock]).
+
+%% @doc The acceptor processes.
+-spec(acceptors(AcceptorSup :: pid()) -> [pid()]).
+acceptors(AcceptorSup) ->
+    [Pid || {_, Pid, _, _} <- supervisor:which_children(AcceptorSup), is_pid(Pid)].
 
 %% @doc Count acceptors.
 -spec(count_acceptors(AcceptorSup :: pid()) -> pos_integer()).

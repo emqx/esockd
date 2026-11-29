@@ -22,6 +22,8 @@
 
 -export([start_link/7]).
 
+-export([set_peer_stats/2]).
+
 %% state callbacks
 -export([handle_event/4]).
 
@@ -61,6 +63,8 @@
     upgrade_funs :: [esockd:sock_fun()],
     conn_limiter :: undefined | esockd_generic_limiter:limiter(),
     tarpit :: undefined | esockd_tarpit:handle(),
+    %% Set while a peer stats collection runs for the listener.
+    peer_stats :: undefined | esockd_peer_stats:tab(),
     listener :: pid(),
     conn_sup :: pid()
                 %% NOTE: Only for tests
@@ -85,6 +89,12 @@ start_link(ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, LSock) -
         []
     ).
 
+%% @doc Start or stop counting accepted sockets by peer address.
+%% Called by esockd_peer_stats.
+-spec set_peer_stats(pid(), undefined | esockd_peer_stats:tab()) -> ok.
+set_peer_stats(Acceptor, Tab) ->
+    gen_statem:cast(Acceptor, {set_peer_stats, Tab}).
+
 %%--------------------------------------------------------------------
 %% gen_server callbacks
 %%--------------------------------------------------------------------
@@ -102,6 +112,8 @@ init([ListenerRef, ConnSup, {Mod, Opts}, UpgradeFuns, Limiter, Tarpit, LSock]) -
         upgrade_funs = UpgradeFuns,
         conn_limiter = Limiter,
         tarpit = Tarpit,
+        %% A collection can be running already, e.g. after a restart.
+        peer_stats = esockd_peer_stats:lookup(ListenerRef),
         listener = Listener,
         conn_sup = ConnSup
     },
@@ -137,6 +149,8 @@ handle_event(info, Message, State = {accepting, Ref, InState}, D) ->
         Info ->
             handle_info(info, Info, State, D)
     end;
+handle_event(cast, {set_peer_stats, Tab}, _State, D) ->
+    {keep_state, D#d{peer_stats = Tab}};
 handle_event({timeout, cooldown}, begin_waiting, {accepting, Ref, suspending}, D) ->
     {next_state, {accepting, Ref, waiting}, D};
 handle_event({timeout, cooldown}, begin_waiting, suspending, D) ->
@@ -318,24 +332,20 @@ inc_stats(#d{listener_ref = ListenerRef}, Tag) ->
 %% when a peer stats collection runs.
 count(D, Peer, Tag) ->
     ok = inc_stats(D, Tag),
-    case Peer of
-        undefined -> ok;
-        {Entry, Ip} -> esockd_peer_stats:inc_entry(Entry, Ip, counter(Tag))
+    case D of
+        #d{peer_stats = undefined} -> ok;
+        #d{peer_stats = Tab} -> esockd_peer_stats:inc_tab(Tab, Peer, counter(Tag))
     end.
 
-%% `undefined' when no peer stats collection runs for the listener: then
-%% the cost is one ets lookup, and the peer address is not read.
-%% A socket whose peer address cannot be read (the client already closed
-%% it) is counted under `undefined', so the totals match the stats.
-peer_stats_peer(#d{listener_ref = ListenerRef, modctx = {Mod, _}}, Sock) ->
-    case esockd_peer_stats:lookup(ListenerRef) of
-        undefined ->
-            undefined;
-        Entry ->
-            case Mod:peer_ip(Sock) of
-                {ok, Ip} -> {Entry, Ip};
-                {error, _} -> {Entry, undefined}
-            end
+%% The peer address is read only while a peer stats collection runs.
+%% A socket whose address cannot be read (the client already closed it) is
+%% counted under `undefined', so the totals match the listener stats.
+peer_stats_peer(#d{peer_stats = undefined}, _Sock) ->
+    undefined;
+peer_stats_peer(#d{modctx = {Mod, _}}, Sock) ->
+    case Mod:peer_ip(Sock) of
+        {ok, Ip} -> Ip;
+        {error, _} -> undefined
     end.
 
 counter(accepted) -> ?ARG_ACCEPTED;

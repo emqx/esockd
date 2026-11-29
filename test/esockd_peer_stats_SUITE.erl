@@ -48,20 +48,20 @@ t_api(_) ->
     ok = esockd:inc_peer_stats(Ref, ?IP1, banned),
     ok = esockd:inc_peer_stats(Ref, ?IP2, auth_failed),
     {ok, R1} = esockd:get_peer_stats(Ref),
-    ?assertMatch(#{state := running, stopped_at := undefined, max_entries := 100000,
-                   overflow := #{}}, R1),
-    ?assertEqual(#{?IP1 => #{banned => 2}, ?IP2 => #{auth_failed => 1}},
-                 maps:get(peers, R1)),
+    ?assertMatch(#{state := running, stopped_at := undefined, peer_count := 2,
+                   totals := #{banned := 2, auth_failed := 1}}, R1),
+    ?assertEqual([{?IP1, #{banned => 2}}, {?IP2, #{auth_failed => 1}}],
+                 maps:get(top, R1)),
     ok = esockd:stop_peer_stats(Ref),
     ok = esockd:stop_peer_stats(Ref),
     %% Stopped: not counted, but the data is kept.
     ok = esockd:inc_peer_stats(Ref, ?IP1, banned),
     {ok, R2} = esockd:get_peer_stats(Ref),
     ?assertMatch(#{state := stopped, stopped_at := T} when is_integer(T), R2),
-    ?assertEqual(maps:get(peers, R1), maps:get(peers, R2)),
+    ?assertEqual(maps:get(top, R1), maps:get(top, R2)),
     %% A new start discards the old data.
     ok = esockd:start_peer_stats(Ref, #{}),
-    ?assertMatch({ok, #{state := running, peers := P}} when map_size(P) =:= 0,
+    ?assertMatch({ok, #{state := running, peer_count := 0, top := [], totals := #{}}},
                  esockd:get_peer_stats(Ref)),
     ok = esockd:clear_peer_stats(Ref),
     ok = esockd:clear_peer_stats(Ref),
@@ -72,26 +72,45 @@ t_invalid_opts(_) ->
     Ref = {test, 7101},
     ?assertEqual({error, {invalid_opts, #{duration => 0}}},
                  esockd:start_peer_stats(Ref, #{duration => 0})),
-    ?assertEqual({error, {invalid_opts, #{max_entries => infinity}}},
-                 esockd:start_peer_stats(Ref, #{max_entries => infinity})),
-    ?assertEqual({error, not_found}, esockd:get_peer_stats(Ref)).
-
-%% When the table is full, new addresses are counted in `overflow'.
-t_overflow(_) ->
-    Ref = {test, 7102},
-    ok = esockd:start_peer_stats(Ref, #{max_entries => 2}),
+    ?assertEqual({error, not_found}, esockd:get_peer_stats(Ref)),
+    ok = esockd:start_peer_stats(Ref, #{}),
     try
-        ok = esockd:inc_peer_stats(Ref, ?IP1, banned),
-        ok = esockd:inc_peer_stats(Ref, ?IP2, banned),
-        %% Full: a new address goes to overflow, a known one still counts.
-        ok = esockd:inc_peer_stats(Ref, ?IP3, banned),
-        ok = esockd:inc_peer_stats(Ref, ?IP3, accepted),
-        ok = esockd:inc_peer_stats(Ref, ?IP1, banned),
-        {ok, R} = esockd:get_peer_stats(Ref),
-        ?assertEqual(#{?IP1 => #{banned => 2}, ?IP2 => #{banned => 1}},
-                     maps:get(peers, R)),
-        %% The overflow rows can take the table over max_entries.
-        ?assertEqual(#{banned => 1, accepted => 1}, maps:get(overflow, R))
+        ?assertEqual({error, {invalid_opts, #{top => 0}}},
+                     esockd:get_peer_stats(Ref, #{top => 0})),
+        ?assertEqual({error, {invalid_opts, #{sort_by => "x"}}},
+                     esockd:get_peer_stats(Ref, #{sort_by => "x"}))
+    after
+        ok = esockd:clear_peer_stats(Ref)
+    end.
+
+%% The top list is limited at read time; the totals and the address count
+%% still cover all addresses.
+t_top(_) ->
+    Ref = {test, 7102},
+    ok = esockd:start_peer_stats(Ref, #{}),
+    try
+        Ips = [{192, 0, 2, I} || I <- lists:seq(1, 50)],
+        %% Address I gets I `accepted' and 51 - I `banned'.
+        lists:foreach(
+          fun({_, _, _, I} = Ip) ->
+                  [ok = esockd:inc_peer_stats(Ref, Ip, accepted) || _ <- lists:seq(1, I)],
+                  [ok = esockd:inc_peer_stats(Ref, Ip, banned) || _ <- lists:seq(1, 51 - I)]
+          end, Ips),
+        ok = esockd:inc_peer_stats(Ref, {0, 0, 0, 0, 0, 0, 0, 1}, accepted),
+        {ok, R1} = esockd:get_peer_stats(Ref, #{top => 3, sort_by => accepted}),
+        ?assertMatch(#{peer_count := 51, totals := #{accepted := 1276, banned := 1275}}, R1),
+        ?assertEqual([{{192, 0, 2, 50}, #{accepted => 50, banned => 1}},
+                      {{192, 0, 2, 49}, #{accepted => 49, banned => 2}},
+                      {{192, 0, 2, 48}, #{accepted => 48, banned => 3}}],
+                     maps:get(top, R1)),
+        {ok, R2} = esockd:get_peer_stats(Ref, #{top => 2, sort_by => banned}),
+        ?assertEqual([{192, 0, 2, 1}, {192, 0, 2, 2}], [Ip || {Ip, _} <- maps:get(top, R2)]),
+        %% `total' is 51 for every IPv4 address; ties go to the higher address.
+        {ok, R3} = esockd:get_peer_stats(Ref, #{top => 1}),
+        ?assertEqual([{192, 0, 2, 50}], [Ip || {Ip, _} <- maps:get(top, R3)]),
+        %% A tag that no address has: all score 0.
+        {ok, R4} = esockd:get_peer_stats(Ref, #{top => 100, sort_by => nothing}),
+        ?assertEqual(51, length(maps:get(top, R4)))
     after
         ok = esockd:clear_peer_stats(Ref)
     end.
@@ -107,7 +126,7 @@ t_auto_stop(_) ->
                       end, 5000),
         ok = esockd:inc_peer_stats(Ref, ?IP1, banned),
         {ok, R} = esockd:get_peer_stats(Ref),
-        ?assertEqual(#{?IP1 => #{banned => 1}}, maps:get(peers, R)),
+        ?assertEqual([{?IP1, #{banned => 1}}], maps:get(top, R)),
         %% Can start again after it stopped by itself.
         ok = esockd:start_peer_stats(Ref, #{})
     after
@@ -120,6 +139,22 @@ t_tcp_listener(_) ->
     try
         check_listener(Port)
     after
+        ok = esockd:close(echo, Port)
+    end.
+
+%% Acceptors started while a collection runs (here by set_options) count too.
+t_acceptor_restart(_) ->
+    Port = 7113,
+    Ref = {echo, Port},
+    {ok, _} = esockd:open(echo, Port, [{acceptors, 2}, {connection_mfargs, echo_server}]),
+    try
+        ok = esockd:start_peer_stats(Ref, #{}),
+        ok = esockd:set_options(Ref, [{acceptors, 3}]),
+        Socks = [connect(Port) || _ <- lists:seq(1, 5)],
+        ok = wait_for(fun() -> local_counts(Ref) =:= #{accepted => 5} end, 5000),
+        [gen_tcp:close(S) || S <- Socks]
+    after
+        ok = esockd:clear_peer_stats(Ref),
         ok = esockd:close(echo, Port)
     end.
 
@@ -173,7 +208,15 @@ check_listener(Port) ->
         ok = wait_for(fun() -> local_counts(Ref) =:= Want end, 5000),
         Stats = maps:from_list(esockd:get_stats(Ref)),
         ?assertMatch(#{accepted := 1, closed_rate_limited := 2}, Stats),
-        [gen_tcp:close(S) || S <- Socks]
+        %% Stopped: the acceptors no longer count.
+        ok = esockd:stop_peer_stats(Ref),
+        Sock4 = connect(Port),
+        ok = wait_for(fun() ->
+                              #{closed_rate_limited := N} = maps:from_list(esockd:get_stats(Ref)),
+                              N =:= 3
+                      end, 5000),
+        ?assertEqual(Want, local_counts(Ref)),
+        [gen_tcp:close(S) || S <- [Sock4 | Socks]]
     after
         ok = esockd:clear_peer_stats(Ref)
     end.
@@ -183,8 +226,8 @@ connect(Port) ->
     Sock.
 
 local_counts(Ref) ->
-    {ok, #{peers := Peers}} = esockd:get_peer_stats(Ref),
-    maps:get(?LOCAL, Peers, #{}).
+    {ok, #{top := Top}} = esockd:get_peer_stats(Ref),
+    proplists:get_value(?LOCAL, Top, #{}).
 
 wait_for(Fun, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,

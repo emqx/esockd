@@ -17,17 +17,21 @@
 %% @doc Per-source-address connection counts for a listener, collected for a
 %% bounded time on request.
 %%
-%% A collection is started for one listener, runs for `duration' ms (or until
-%% stopped), and counts each accepted socket by its peer IP address and by
-%% the outcome tag that `esockd:get_stats/1' uses (`accepted',
-%% `closed_rate_limited', `closed_rate_limited_tarpit', ...). The caller can
-%% add its own tags for the same address with `inc/3', for example when the
-%% protocol layer rejects the client later.
+%% A collection is started for one listener and runs for `duration' ms, or
+%% until it is stopped. Each accepted socket is counted under its peer IP
+%% address and the outcome tag that `esockd:get_stats/1' uses (`accepted',
+%% `closed_rate_limited', `closed_rate_limited_tarpit', ...). A caller above
+%% esockd can add its own tags for the same address with `inc/3', for example
+%% when the protocol layer rejects the client later.
 %%
-%% Cost when no collection runs: one ets lookup per accepted socket.
-%% Memory is bounded by `max_entries' rows (one row per address and tag).
-%% When the table is full, counts for new addresses go to an `overflow' row
-%% per tag, so totals stay correct.
+%% The server tells the acceptors of the listener when a collection starts
+%% and stops, and they keep the table in their state. So when no collection
+%% runs, an acceptor does no extra work for an accepted socket.
+%%
+%% The table is not size limited while counting: the collection is bounded in
+%% time instead, and each row needs an address that completed a TCP
+%% handshake. The limit applies when reading: `collect/2' returns the top
+%% `top' addresses.
 %%
 %% The data of a stopped collection is kept until the next start or clear,
 %% so it can be read after the collection ends.
@@ -41,14 +45,14 @@
     start/2,
     stop/1,
     clear/1,
-    collect/1,
+    collect/2,
     inc/3
 ]).
 
-%% Internal, for the acceptor.
+%% Internal, for the acceptors.
 -export([
     lookup/1,
-    inc_entry/3
+    inc_tab/3
 ]).
 
 -export([
@@ -58,32 +62,39 @@
     handle_info/2
 ]).
 
--export_type([opts/0, result/0, entry/0]).
+-export_type([tab/0, opts/0, collect_opts/0, result/0]).
 
 -define(SERVER, ?MODULE).
-%% Running collections: {ListenerRef, Tab, MaxEntries}.
+%% Running collections: {ListenerRef, Tab}.
 -define(REG, esockd_peer_stats_reg).
 -define(DEFAULT_DURATION, 60000).
--define(DEFAULT_MAX_ENTRIES, 100000).
+-define(DEFAULT_TOP, 100).
 
 -type listener_ref() :: esockd:listener_ref().
 -type tag() :: atom().
+-type peer() :: inet:ip_address() | undefined.
+-type counts() :: #{tag() => pos_integer()}.
 
--type opts() :: #{
-    duration => pos_integer(),
-    max_entries => pos_integer()
+-opaque tab() :: ets:tid().
+
+-type opts() :: #{duration => pos_integer()}.
+
+-type collect_opts() :: #{
+    top => pos_integer(),
+    %% `total': the sum of all tags of an address.
+    sort_by => total | tag()
 }.
-
--opaque entry() :: {ets:tid(), pos_integer()}.
 
 -type result() :: #{
     state := running | stopped,
     started_at := integer(),
     stopped_at := integer() | undefined,
-    max_entries := pos_integer(),
-    %% `undefined': the address of the socket could not be read.
-    peers := #{inet:ip_address() | undefined => #{tag() => non_neg_integer()}},
-    overflow := #{tag() => non_neg_integer()}
+    %% Number of distinct addresses.
+    peer_count := non_neg_integer(),
+    %% Sums over all addresses.
+    totals := counts(),
+    %% Highest first. `undefined': the address of the socket could not be read.
+    top := [{peer(), counts()}]
 }.
 
 %%--------------------------------------------------------------------
@@ -99,14 +110,15 @@ start_link() ->
 %% (default 60000).
 -spec start(listener_ref(), opts()) -> ok | {error, already_running | {invalid_opts, term()}}.
 start(ListenerRef, Opts) when is_map(Opts) ->
-    case check_opts(Opts) of
-        {ok, Duration, MaxEntries} ->
-            gen_server:call(?SERVER, {start, ListenerRef, Duration, MaxEntries}, infinity);
-        {error, Reason} ->
-            {error, {invalid_opts, Reason}}
+    Duration = maps:get(duration, Opts, ?DEFAULT_DURATION),
+    case is_integer(Duration) andalso Duration > 0 of
+        true ->
+            gen_server:call(?SERVER, {start, ListenerRef, Duration}, infinity);
+        false ->
+            {error, {invalid_opts, #{duration => Duration}}}
     end.
 
-%% @doc Stop a running collection. The data is kept for `collect/1'.
+%% @doc Stop a running collection. The data is kept for `collect/2'.
 -spec stop(listener_ref()) -> ok.
 stop(ListenerRef) ->
     gen_server:call(?SERVER, {stop, ListenerRef}, infinity).
@@ -116,38 +128,51 @@ stop(ListenerRef) ->
 clear(ListenerRef) ->
     gen_server:call(?SERVER, {clear, ListenerRef}, infinity).
 
-%% @doc Read the counts, while the collection runs or after it stopped.
--spec collect(listener_ref()) -> {ok, result()} | {error, not_found}.
-collect(ListenerRef) ->
-    case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
-        {ok, Tab, Info} ->
-            try ets:foldl(fun fold_row/2, Info#{peers => #{}, overflow => #{}}, Tab) of
-                Result -> {ok, Result}
-            catch
-                error:badarg ->
-                    %% Cleared or restarted while we read.
+%% @doc Read the top `top' addresses (default 100), highest `sort_by' first
+%% (default `total'), while the collection runs or after it stopped.
+-spec collect(listener_ref(), collect_opts()) ->
+    {ok, result()} | {error, not_found | {invalid_opts, term()}}.
+collect(ListenerRef, Opts) when is_map(Opts) ->
+    Top = maps:get(top, Opts, ?DEFAULT_TOP),
+    SortBy = maps:get(sort_by, Opts, total),
+    if
+        not (is_integer(Top) andalso Top > 0) ->
+            {error, {invalid_opts, #{top => Top}}};
+        not is_atom(SortBy) ->
+            {error, {invalid_opts, #{sort_by => SortBy}}};
+        true ->
+            case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
+                {ok, Tab, Info} ->
+                    try scan(Tab, Top, SortBy) of
+                        Scan -> {ok, maps:merge(Info, Scan)}
+                    catch
+                        error:badarg ->
+                            %% Cleared or restarted while we read.
+                            {error, not_found}
+                    end;
+                {error, not_found} ->
                     {error, not_found}
-            end;
-        {error, not_found} ->
-            {error, not_found}
+            end
     end.
 
 %% @doc Count one event with `Tag' for a peer address, when a collection runs
 %% for the listener. Does nothing otherwise. For callers above esockd, for
 %% example a protocol layer that rejects the client after the socket was
 %% accepted, or that knows the real address from a proxy protocol header.
+%% Costs one ets lookup when no collection runs.
 -spec inc(listener_ref(), inet:ip_address(), tag()) -> ok.
 inc(ListenerRef, PeerIp, Tag) when is_atom(Tag) ->
     case lookup(ListenerRef) of
         undefined -> ok;
-        Entry -> inc_entry(Entry, PeerIp, Tag)
+        Tab -> inc_tab(Tab, PeerIp, Tag)
     end.
 
-%% @doc The running collection for a listener, or `undefined'.
--spec lookup(listener_ref()) -> entry() | undefined.
+%% @doc The table of the running collection for a listener, or `undefined'.
+%% An acceptor calls this once when it starts.
+-spec lookup(listener_ref()) -> tab() | undefined.
 lookup(ListenerRef) ->
     try ets:lookup(?REG, ListenerRef) of
-        [{_, Tab, MaxEntries}] -> {Tab, MaxEntries};
+        [{_, Tab}] -> Tab;
         [] -> undefined
     catch
         error:badarg ->
@@ -155,15 +180,16 @@ lookup(ListenerRef) ->
             undefined
     end.
 
--spec inc_entry(entry(), inet:ip_address() | undefined, tag()) -> ok.
-inc_entry({Tab, MaxEntries}, PeerIp, Tag) ->
-    Key = {PeerIp, Tag},
+-spec inc_tab(tab(), peer(), tag()) -> ok.
+inc_tab(Tab, Peer, Tag) ->
+    Key = {Peer, Tag},
     try
-        _ = ets:update_counter(Tab, Key, 1),
+        _ = ets:update_counter(Tab, Key, 1, {Key, 0}),
         ok
     catch
         error:badarg ->
-            new_entry(Tab, MaxEntries, Key, Tag)
+            %% The collection was cleared or restarted.
+            ok
     end.
 
 %%--------------------------------------------------------------------
@@ -172,25 +198,26 @@ inc_entry({Tab, MaxEntries}, PeerIp, Tag) ->
 
 init([]) ->
     _ = ets:new(?REG, [named_table, protected, set, {read_concurrency, true}]),
-    %% ListenerRef => #{tab, timer, state, started_at, stopped_at, max_entries}
+    %% ListenerRef => #{tab, timer, state, started_at, stopped_at}
     {ok, #{}}.
 
-handle_call({start, Ref, Duration, MaxEntries}, _From, State) ->
+handle_call({start, Ref, Duration}, _From, State) ->
     case State of
         #{Ref := #{state := running}} ->
             {reply, {error, already_running}, State};
         _ ->
             State1 = delete_collection(Ref, State),
-            Tab = ets:new(?MODULE, [public, set, {write_concurrency, true}]),
-            true = ets:insert(?REG, {Ref, Tab, MaxEntries}),
+            Tab = ets:new(?MODULE, [public, ordered_set, {write_concurrency, true}]),
+            %% Insert first: an acceptor that starts after this reads it.
+            true = ets:insert(?REG, {Ref, Tab}),
+            ok = notify_acceptors(Ref, Tab),
             TRef = erlang:start_timer(Duration, self(), {stop, Ref}),
             C = #{
                 tab => Tab,
                 timer => TRef,
                 state => running,
                 started_at => erlang:system_time(millisecond),
-                stopped_at => undefined,
-                max_entries => MaxEntries
+                stopped_at => undefined
             },
             {reply, ok, State1#{Ref => C}}
     end;
@@ -201,7 +228,7 @@ handle_call({clear, Ref}, _From, State) ->
 handle_call({info, Ref}, _From, State) ->
     case State of
         #{Ref := C = #{tab := Tab}} ->
-            Info = maps:with([state, started_at, stopped_at, max_entries], C),
+            Info = maps:with([state, started_at, stopped_at], C),
             {reply, {ok, Tab, Info}, State};
         _ ->
             {reply, {error, not_found}, State}
@@ -226,40 +253,12 @@ handle_info(_Info, State) ->
 %% Internal funcs
 %%--------------------------------------------------------------------
 
-check_opts(Opts) ->
-    Duration = maps:get(duration, Opts, ?DEFAULT_DURATION),
-    MaxEntries = maps:get(max_entries, Opts, ?DEFAULT_MAX_ENTRIES),
-    if
-        not (is_integer(Duration) andalso Duration > 0) ->
-            {error, #{duration => Duration}};
-        not (is_integer(MaxEntries) andalso MaxEntries > 0) ->
-            {error, #{max_entries => MaxEntries}};
-        true ->
-            {ok, Duration, MaxEntries}
-    end.
-
-%% The size check is not atomic with the insert, so concurrent acceptors can
-%% go a few rows over `max_entries'.
-new_entry(Tab, MaxEntries, Key, Tag) ->
-    try
-        Key1 =
-            case ets:info(Tab, size) < MaxEntries of
-                true -> Key;
-                false -> {overflow, Tag}
-            end,
-        _ = ets:update_counter(Tab, Key1, 1, {Key1, 0}),
-        ok
-    catch
-        error:badarg ->
-            %% The collection was cleared or restarted.
-            ok
-    end.
-
 stop_collection(Ref, State) ->
     case State of
         #{Ref := C = #{state := running, timer := TRef}} ->
             _ = erlang:cancel_timer(TRef),
             true = ets:delete(?REG, Ref),
+            ok = notify_acceptors(Ref, undefined),
             State#{Ref := C#{state := stopped,
                              timer := undefined,
                              stopped_at := erlang:system_time(millisecond)}};
@@ -277,8 +276,73 @@ delete_collection(Ref, State0) ->
             State
     end.
 
-fold_row({{overflow, Tag}, N}, Acc = #{overflow := O}) ->
-    Acc#{overflow := O#{Tag => N}};
-fold_row({{Ip, Tag}, N}, Acc = #{peers := P}) ->
-    Counts = maps:get(Ip, P, #{}),
-    Acc#{peers := P#{Ip => Counts#{Tag => N}}}.
+%% Only tcp (also ssl) and tcpsocket listeners have esockd_acceptor_fsm
+%% acceptors. For any other reference, inc/3 still counts.
+notify_acceptors(Ref, Tab) ->
+    case listener_acceptors(Ref) of
+        [] ->
+            ok;
+        Pids ->
+            lists:foreach(fun(Pid) -> esockd_acceptor_fsm:set_peer_stats(Pid, Tab) end, Pids)
+    end.
+
+listener_acceptors(Ref) ->
+    try
+        Type = esockd_server:get_listener_prop(Ref, type),
+        Sup = esockd_server:get_listener_prop(Ref, acceptor_sup),
+        case (Type =:= tcp orelse Type =:= tcpsocket) andalso is_pid(Sup) of
+            true -> esockd_acceptor_sup:acceptors(Sup);
+            false -> []
+        end
+    catch
+        exit:_ ->
+            %% The listener or its acceptor supervisor is stopping.
+            []
+    end.
+
+%% One pass over the table. The rows of an address are next to each other,
+%% because the key is {Peer, Tag}. The top list is a gb_tree of at most `Top'
+%% entries, keyed by {Score, Peer}; the address breaks ties.
+scan(Tab, Top, SortBy) ->
+    Acc0 = #{max => Top, sort_by => SortBy, cur => none,
+             peer_count => 0, totals => #{}, size => 0, tree => gb_trees:empty()},
+    #{peer_count := PeerCount, totals := Totals, tree := Tree} =
+        flush_peer(ets:foldl(fun scan_row/2, Acc0, Tab)),
+    #{
+        peer_count => PeerCount,
+        totals => Totals,
+        top => [V || {_Key, V} <- lists:reverse(gb_trees:to_list(Tree))]
+    }.
+
+scan_row({{Peer, Tag}, N}, Acc = #{cur := {Peer, Counts}, totals := Totals}) ->
+    Acc#{cur := {Peer, Counts#{Tag => N}}, totals := add(Tag, N, Totals)};
+scan_row({{Peer, Tag}, N}, Acc0) ->
+    Acc = #{totals := Totals} = flush_peer(Acc0),
+    Acc#{cur := {Peer, #{Tag => N}}, totals := add(Tag, N, Totals)}.
+
+flush_peer(Acc = #{cur := none}) ->
+    Acc;
+flush_peer(Acc = #{cur := {Peer, Counts}, peer_count := PC, max := Max,
+                   sort_by := SortBy, size := Size, tree := Tree}) ->
+    Key = {score(SortBy, Counts), Peer},
+    Acc1 = Acc#{cur := none, peer_count := PC + 1},
+    case Size < Max of
+        true ->
+            Acc1#{size := Size + 1, tree := gb_trees:insert(Key, {Peer, Counts}, Tree)};
+        false ->
+            case Key > element(1, gb_trees:smallest(Tree)) of
+                true ->
+                    {_, _, Tree1} = gb_trees:take_smallest(Tree),
+                    Acc1#{tree := gb_trees:insert(Key, {Peer, Counts}, Tree1)};
+                false ->
+                    Acc1
+            end
+    end.
+
+score(total, Counts) ->
+    lists:sum(maps:values(Counts));
+score(Tag, Counts) ->
+    maps:get(Tag, Counts, 0).
+
+add(Tag, N, Map) ->
+    Map#{Tag => maps:get(Tag, Map, 0) + N}.

@@ -172,8 +172,9 @@ short time:
 
     ok = esockd:start_peer_stats({echo, 5000}, #{duration => 60000}).
     %% ... 60 seconds later, or at any time while it runs:
-    {ok, #{state := stopped, peers := Peers}} = esockd:get_peer_stats({echo, 5000}).
-    %% Peers = #{{198,51,100,7} => #{accepted => 3, closed_rate_limited => 410}, ...}
+    {ok, #{state := stopped, peer_count := N, totals := Totals, top := Top}} =
+        esockd:get_peer_stats({echo, 5000}, #{top => 20, sort_by => closed_rate_limited}).
+    %% Top = [{{198,51,100,7}, #{accepted => 3, closed_rate_limited => 410}}, ...]
     ok = esockd:clear_peer_stats({echo, 5000}).
 
 Each accepted socket is counted once under its peer IP address, with the
@@ -185,22 +186,27 @@ cannot be read, because the client already closed it, is counted under
 - The collection stops by itself after `duration` ms (default 60000).
   `esockd:stop_peer_stats/1` stops it earlier. The data is kept until the next
   start or `esockd:clear_peer_stats/1`.
-- `max_entries` (default 100000) caps the rows, one per address and tag.
-  A row uses about 130 bytes for IPv4, so the default is about 12 MB. When the
-  table is full, new addresses are counted in `overflow`, by tag.
-- When no collection runs, the cost is one ets lookup per accepted socket.
-  While it runs, the acceptor also reads the peer address of each socket.
+- The acceptors are told when a collection starts and stops. When none runs,
+  an accepted socket costs nothing extra. While one runs, the acceptor reads
+  the peer address and updates one ets counter.
+- The table has no size limit while counting; the time limit bounds it, and
+  each address had to complete a TCP handshake. A row (one address and tag)
+  uses about 130 bytes, so 100,000 addresses with 2 tags use about 25 MB.
+- `esockd:get_peer_stats/2` returns the `top` addresses (default 100), highest
+  `sort_by` first (default `total`, the sum of all tags of an address), plus
+  `peer_count` and `totals` over all addresses. It reads the whole table:
+  about 110 ms for 100,000 addresses.
 
 A protocol layer can count its own outcomes for the same address, for
 example a client it rejects after the CONNECT packet, or the real client
-address from a proxy protocol header. This does nothing when no collection
-runs:
+address from a proxy protocol header. It costs one ets lookup when no
+collection runs:
 
     ok = esockd:inc_peer_stats({echo, 5000}, PeerIp, banned).
 
 With proxy protocol, the acceptor sees the address of the proxy, not of the
-client. Peer stats apply to `tcp`, `ssl` and `tcpsocket` listeners, not to
-`dtls` or `udp`.
+client. The acceptors count for `tcp`, `ssl` and `tcpsocket` listeners, not
+for `dtls` or `udp`.
 
 ### Close a listener
 
