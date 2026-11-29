@@ -36,6 +36,7 @@
         , ssl_upgrade/3
         , proxy_upgrade_fun/1
         , proxy_upgrade/2
+        , proxy_upgrade/3
         ]).
 
 -export_type([socket/0, listen_socket/0]).
@@ -595,6 +596,25 @@ proxy_upgrade(Sock, Timeout) ->
     case esockd_proxy_protocol:recv(?MODULE, Sock, Timeout) of
         {ok, ProxySock} -> {ok, ProxySock};
         {error, Reason} -> {error, Reason}
+    end.
+
+%% @doc proxy_upgrade/2 while a peer stats collection runs: count the socket
+%% under the source address from the header, or under the proxy's address
+%% when the header cannot be read. The acceptor adds the table to the args.
+proxy_upgrade(Sock, Timeout, PeerStats) ->
+    case proxy_upgrade(Sock, Timeout) of
+        {ok, NSock} = Ok ->
+            ok = esockd_peer_stats:inc_tab(PeerStats, peer_ip(NSock), accepted),
+            Ok;
+        Error ->
+            ok = esockd_peer_stats:inc_tab(PeerStats, peer_ip(Sock), closed_proxy_protocol_error),
+            Error
+    end.
+
+peer_ip(Sock) ->
+    case peername(Sock) of
+        {ok, {Ip, _Port}} -> Ip;
+        {error, _} -> undefined
     end.
 
 proxy_protocol_timeout(Opts) ->

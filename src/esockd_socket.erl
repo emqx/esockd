@@ -36,7 +36,7 @@
 -export([peercert/1, peer_cert_subject/1, peer_cert_common_name/1, peersni/1]).
 
 %% Internal callbacks
--export([proxy_upgrade_fun/1, proxy_upgrade/2]).
+-export([proxy_upgrade_fun/1, proxy_upgrade/2, proxy_upgrade/3]).
 
 -export_type([socket/0]).
 
@@ -231,6 +231,23 @@ proxy_upgrade_fun(Opts) ->
 
 proxy_upgrade(Sock, Timeout) ->
     esockd_proxy_protocol:recv(?MODULE, Sock, Timeout).
+
+%% @doc proxy_upgrade/2 while a peer stats collection runs: count the socket
+%% under the source address from the header, or under the proxy's address
+%% when the header cannot be read. The acceptor adds the table to the args.
+proxy_upgrade(Sock, Timeout, PeerStats) ->
+    Result = proxy_upgrade(Sock, Timeout),
+    Tag = case Result of
+              {ok, _} -> accepted;
+              {error, _} -> closed_proxy_protocol_error
+          end,
+    %% peername/1 returns the source address from the header when there is one.
+    Ip = case peername(Sock) of
+             {ok, {Addr, _Port}} -> Addr;
+             {error, _} -> undefined
+         end,
+    ok = esockd_peer_stats:inc_tab(PeerStats, Ip, Tag),
+    Result.
 
 proxy_protocol_timeout(Opts) ->
     proplists:get_value(proxy_protocol_timeout, Opts, ?PROXY_RECV_TIMEOUT).

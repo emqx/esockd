@@ -184,6 +184,52 @@ t_tarpit(_) ->
         ok = esockd:close(echo, Port)
     end.
 
+%% With proxy protocol, an accepted socket is counted under the source
+%% address from the header. A refused socket, and one whose header cannot be
+%% read, is counted under the proxy's address.
+t_proxy_protocol_tcp(_) ->
+    check_proxy_protocol(7120, open).
+
+t_proxy_protocol_tcpsocket(_) ->
+    check_proxy_protocol(7121, open_tcpsocket).
+
+check_proxy_protocol(Port, OpenFun) ->
+    Ref = {echo, Port},
+    {ok, _} = esockd:OpenFun(echo, Port,
+                             [{proxy_protocol, true},
+                              {proxy_protocol_timeout, 5000},
+                              {acceptors, 1},
+                              %% The 1st and 2nd sockets are accepted, the next ones refused.
+                              {limiter, #{module => esockd_limiter,
+                                          capacity => 3, interval => 60}},
+                              {connection_mfargs, echo_server}]),
+    try
+        ok = esockd:start_peer_stats(Ref, #{}),
+        %% PPv2, TCP over IPv4, source 127.50.210.1.
+        Sock1 = connect(Port),
+        ok = gen_tcp:send(Sock1, <<13,10,13,10,0,13,10,81,85,73,84,10,33,17,0,
+                                   12,127,50,210,1,210,21,16,142,250,32,1,181>>),
+        ok = gen_tcp:send(Sock1, <<"Hello">>),
+        {ok, <<"Hello">>} = gen_tcp:recv(Sock1, 0, 5000),
+        %% Not a proxy protocol header.
+        Sock2 = connect(Port),
+        ok = gen_tcp:send(Sock2, <<"GET / HTTP/1.1\r\n">>),
+        {error, closed} = gen_tcp:recv(Sock2, 0, 5000),
+        Sock3 = connect(Port),
+        Want = [{{127, 0, 0, 1}, #{closed_proxy_protocol_error => 1, closed_rate_limited => 1}},
+                {{127, 50, 210, 1}, #{accepted => 1}}],
+        ok = wait_for(fun() ->
+                              {ok, #{top := Top}} = esockd:get_peer_stats(Ref),
+                              lists:sort(Top) =:= Want
+                      end, 5000),
+        ?assertMatch(#{accepted := 2, closed_rate_limited := 1},
+                     maps:from_list(esockd:get_stats(Ref))),
+        [gen_tcp:close(S) || S <- [Sock1, Sock2, Sock3]]
+    after
+        ok = esockd:clear_peer_stats(Ref),
+        ok = esockd:close(echo, Port)
+    end.
+
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------

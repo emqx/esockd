@@ -204,9 +204,14 @@ collection runs:
 
     ok = esockd:inc_peer_stats({echo, 5000}, PeerIp, banned).
 
-With proxy protocol, the acceptor sees the address of the proxy, not of the
-client. The acceptors count for `tcp`, `ssl` and `tcpsocket` listeners, not
-for `dtls` or `udp`.
+With proxy protocol, an accepted socket is counted after its header is read,
+in the connection process, under the source address from the header. A socket
+whose header cannot be read is counted as `closed_proxy_protocol_error` under
+the proxy's address. A socket refused by the rate limit is not read, so it is
+counted under the proxy's address.
+
+The acceptors count for `tcp`, `ssl` and `tcpsocket` listeners, not for `dtls`
+or `udp`.
 
 ### Close a listener
 
