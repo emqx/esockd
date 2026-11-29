@@ -49,10 +49,11 @@
     inc/3
 ]).
 
-%% Internal, for the acceptors.
+%% Internal, for the acceptors and connection processes.
 -export([
     lookup/1,
-    inc_tab/3
+    inc_tab/3,
+    inc_upgraded/4
 ]).
 
 -export([
@@ -192,6 +193,17 @@ inc_tab(Tab, Peer, Tag) ->
             ok
     end.
 
+%% @doc Count an accepted socket after its upgrades (proxy protocol, TLS),
+%% in the connection process: `accepted' under the peer address of the
+%% upgraded socket, which is the source address from a proxy protocol
+%% header, or `closed_upgrade_error' under the address read before the
+%% upgrades when one failed.
+-spec inc_upgraded(tab(), peer(), {ok, Sock} | {error, term()}, fun((Sock) -> peer())) -> ok.
+inc_upgraded(Tab, _RawPeer, {ok, Sock}, PeerFun) ->
+    inc_tab(Tab, PeerFun(Sock), accepted);
+inc_upgraded(Tab, RawPeer, {error, _}, _PeerFun) ->
+    inc_tab(Tab, RawPeer, closed_upgrade_error).
+
 %%--------------------------------------------------------------------
 %% gen_server callbacks
 %%--------------------------------------------------------------------
@@ -255,16 +267,34 @@ handle_info(_Info, State) ->
 
 stop_collection(Ref, State) ->
     case State of
-        #{Ref := C = #{state := running, timer := TRef}} ->
+        #{Ref := C = #{state := running, timer := TRef, tab := Tab}} ->
             _ = erlang:cancel_timer(TRef),
             true = ets:delete(?REG, Ref),
             ok = notify_acceptors(Ref, undefined),
+            StoppedAt = erlang:system_time(millisecond),
             State#{Ref := C#{state := stopped,
                              timer := undefined,
-                             stopped_at := erlang:system_time(millisecond)}};
+                             stopped_at := StoppedAt,
+                             tab := freeze(Tab)}};
         _ ->
             State
     end.
+
+%% A connection process can still hold the public table, for example while
+%% it waits for a proxy protocol header. Copy the rows to a protected table
+%% and delete the public one, so the result does not change after the stop:
+%% a late write fails, and inc_tab/3 ignores it.
+freeze(Tab) ->
+    Frozen = ets:new(?MODULE, [protected, ordered_set]),
+    ok = copy_rows(ets:select(Tab, [{'_', [], ['$_']}], 1000), Frozen),
+    true = ets:delete(Tab),
+    Frozen.
+
+copy_rows('$end_of_table', _To) ->
+    ok;
+copy_rows({Rows, Cont}, To) ->
+    true = ets:insert(To, Rows),
+    copy_rows(ets:select(Cont), To).
 
 delete_collection(Ref, State0) ->
     State = stop_collection(Ref, State0),
@@ -279,12 +309,8 @@ delete_collection(Ref, State0) ->
 %% Only tcp (also ssl) and tcpsocket listeners have esockd_acceptor_fsm
 %% acceptors. For any other reference, inc/3 still counts.
 notify_acceptors(Ref, Tab) ->
-    case listener_acceptors(Ref) of
-        [] ->
-            ok;
-        Pids ->
-            lists:foreach(fun(Pid) -> esockd_acceptor_fsm:set_peer_stats(Pid, Tab) end, Pids)
-    end.
+    lists:foreach(fun(Pid) -> esockd_acceptor_fsm:set_peer_stats(Pid, Tab) end,
+                  listener_acceptors(Ref)).
 
 listener_acceptors(Ref) ->
     try

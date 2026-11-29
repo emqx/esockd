@@ -60,13 +60,7 @@
 -record(d, {
     listener_ref :: esockd:listener_ref(),
     modctx :: {module(), _Ctx},
-    %% As given at start, and as passed to the connection: with the peer
-    %% stats table added to the proxy protocol upgrade, while a collection runs.
-    upgrade_funs0 :: [esockd:sock_fun()],
     upgrade_funs :: [esockd:sock_fun()],
-    %% With proxy protocol, the connection process counts an accepted socket
-    %% in the peer stats, under the source address from the header.
-    proxy_protocol :: boolean(),
     conn_limiter :: undefined | esockd_generic_limiter:limiter(),
     tarpit :: undefined | esockd_tarpit:handle(),
     %% Set while a peer stats collection runs for the listener.
@@ -112,20 +106,17 @@ init([ListenerRef, ConnSup, {Mod, Opts}, UpgradeFuns, Limiter, Tarpit, LSock]) -
     _ = erlang:process_flag(trap_exit, true),
     {_Mod, Listener} = esockd_server:get_listener_prop(ListenerRef, listener),
     Ctx = Mod:init(LSock, Opts),
-    PeerStats = esockd_peer_stats:lookup(ListenerRef),
-    D0 = #d{
+    D = #d{
         listener_ref = ListenerRef,
         modctx = {Mod, Ctx},
-        upgrade_funs0 = UpgradeFuns,
         upgrade_funs = UpgradeFuns,
-        proxy_protocol = lists:any(fun is_proxy_upgrade/1, UpgradeFuns),
         conn_limiter = Limiter,
         tarpit = Tarpit,
         listener = Listener,
+        %% A collection can be running already, e.g. after a restart.
+        peer_stats = esockd_peer_stats:lookup(ListenerRef),
         conn_sup = ConnSup
     },
-    %% A collection can be running already, e.g. after a restart.
-    D = set_peer_stats_tab(D0, PeerStats),
     {ok, waiting, D, {next_event, internal, accept}}.
 
 handle_event(internal, accept, State, D) when State =:= waiting orelse
@@ -159,7 +150,7 @@ handle_event(info, Message, State = {accepting, Ref, InState}, D) ->
             handle_info(info, Info, State, D)
     end;
 handle_event(cast, {set_peer_stats, Tab}, _State, D) ->
-    {keep_state, set_peer_stats_tab(D, Tab)};
+    {keep_state, D#d{peer_stats = Tab}};
 handle_event({timeout, cooldown}, begin_waiting, {accepting, Ref, suspending}, D) ->
     {next_state, {accepting, Ref, waiting}, D};
 handle_event({timeout, cooldown}, begin_waiting, suspending, D) ->
@@ -214,12 +205,13 @@ handle_socket(
     D = #d{
         modctx = {Mod, Ctx},
         upgrade_funs = UpgradeFuns,
+        peer_stats = PeerStats,
         conn_sup = ConnSup
     }
 ) ->
     case Mod:post_accept(Sock, Ctx) of
         {ok, TransportMod, NSock} ->
-            case start_connection(ConnSup, TransportMod, NSock, UpgradeFuns) of
+            case start_connection(ConnSup, TransportMod, NSock, UpgradeFuns, PeerStats) of
                 {ok, _Pid} ->
                     accepted;
                 ignore ->
@@ -343,33 +335,10 @@ count(D, Peer, Tag) ->
     ok = inc_stats(D, Tag),
     case D of
         #d{peer_stats = undefined} -> ok;
-        #d{proxy_protocol = true} when Tag =:= accepted -> ok;
+        %% The connection process counts it, after the upgrades.
+        _ when Tag =:= accepted -> ok;
         #d{peer_stats = Tab} -> esockd_peer_stats:inc_tab(Tab, Peer, counter(Tag))
     end.
-
-set_peer_stats_tab(D = #d{upgrade_funs0 = Funs0}, Tab) ->
-    Funs = case Tab of
-               undefined -> Funs0;
-               _ -> [add_peer_stats(F, Tab) || F <- Funs0]
-           end,
-    D#d{peer_stats = Tab, upgrade_funs = Funs}.
-
-is_proxy_upgrade({F, [_Timeout]}) ->
-    F =:= fun esockd_transport:proxy_upgrade/2 orelse
-        F =:= fun esockd_socket:proxy_upgrade/2;
-is_proxy_upgrade(_) ->
-    false.
-
-add_peer_stats({F, [Timeout]} = UpgradeFun, Tab) ->
-    IsTransport = F =:= fun esockd_transport:proxy_upgrade/2,
-    IsSocket = F =:= fun esockd_socket:proxy_upgrade/2,
-    if
-        IsTransport -> {fun esockd_transport:proxy_upgrade/3, [Timeout, Tab]};
-        IsSocket -> {fun esockd_socket:proxy_upgrade/3, [Timeout, Tab]};
-        true -> UpgradeFun
-    end;
-add_peer_stats(UpgradeFun, _Tab) ->
-    UpgradeFun.
 
 %% The peer address is read only while a peer stats collection runs.
 %% A socket whose address cannot be read (the client already closed it) is
@@ -397,9 +366,9 @@ counter(closed) -> ?ARG_CLOSED_EARLY;
 counter(forbidden) -> ?ARG_CLOSED_FORBIDDEN;
 counter(_) -> ?ARG_CLOSED_OTHER_REASONS.
 
-start_connection(ConnSup, Transport, Sock, UpgradeFuns) when is_pid(ConnSup) ->
-    esockd_connection_sup:start_connection(ConnSup, Transport, Sock, UpgradeFuns);
-start_connection({F, A}, _Transport, Sock, UpgradeFuns) when is_function(F) ->
+start_connection(ConnSup, Transport, Sock, UpgradeFuns, PeerStats) when is_pid(ConnSup) ->
+    esockd_connection_sup:start_connection(ConnSup, Transport, Sock, UpgradeFuns, PeerStats);
+start_connection({F, A}, _Transport, Sock, UpgradeFuns, _PeerStats) when is_function(F) ->
     %% only in tests so far
     apply(F, A ++ [Sock, UpgradeFuns]).
 

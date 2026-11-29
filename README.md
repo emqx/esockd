@@ -183,9 +183,15 @@ same tag as in `esockd:get_stats/1`: `accepted`, `closed_rate_limited`,
 cannot be read, because the client already closed it, is counted under
 `undefined`.
 
+The acceptor counts the sockets it closes or holds. A socket handed to a
+connection process is counted there, after its upgrades (proxy protocol,
+TLS): as `accepted` under the peer address of the upgraded socket, or as
+`closed_upgrade_error` under the address of the raw socket when an upgrade
+failed, for example a TLS handshake error.
+
 - The collection stops by itself after `duration` ms (default 60000).
   `esockd:stop_peer_stats/1` stops it earlier. The data is kept until the next
-  start or `esockd:clear_peer_stats/1`.
+  start or `esockd:clear_peer_stats/1`, and does not change after the stop.
 - The acceptors are told when a collection starts and stops. When none runs,
   an accepted socket costs nothing extra. While one runs, the acceptor reads
   the peer address and updates one ets counter.
@@ -204,11 +210,10 @@ collection runs:
 
     ok = esockd:inc_peer_stats({echo, 5000}, PeerIp, banned).
 
-With proxy protocol, an accepted socket is counted after its header is read,
-in the connection process, under the source address from the header. A socket
-whose header cannot be read is counted as `closed_proxy_protocol_error` under
-the proxy's address. A socket refused by the rate limit is not read, so it is
-counted under the proxy's address.
+With proxy protocol, an accepted socket is counted under the source address
+from the header. A socket whose header cannot be read is counted as
+`closed_upgrade_error` under the proxy's address. A socket refused by the rate
+limit is not read, so it is counted under the proxy's address.
 
 The acceptors count for `tcp`, `ssl` and `tcpsocket` listeners, not for `dtls`
 or `udp`.

@@ -21,7 +21,7 @@
 
 -export([type/1, is_ssl/1]).
 -export([listen/2]).
--export([ready/3, wait/1]).
+-export([ready/3, ready/4, wait/1]).
 -export([send/2, async_send/2, async_send/3, recv/2, recv/3, async_recv/2, async_recv/3]).
 -export([controlling_process/2]).
 -export([close/1, fast_close/1]).
@@ -36,7 +36,6 @@
         , ssl_upgrade/3
         , proxy_upgrade_fun/1
         , proxy_upgrade/2
-        , proxy_upgrade/3
         ]).
 
 -export_type([socket/0, listen_socket/0]).
@@ -88,11 +87,22 @@ is_ssl(#proxy_socket{socket = Sock}) ->
 ready(Pid, Sock, UpgradeFuns) ->
     Pid ! {sock_ready, Sock, UpgradeFuns}.
 
+%% @doc ready/3 while a peer stats collection runs.
+-spec(ready(pid(), socket(), [esockd:sock_fun()], esockd_peer_stats:tab()) -> any()).
+ready(Pid, Sock, UpgradeFuns, PeerStats) ->
+    Pid ! {sock_ready, Sock, UpgradeFuns, PeerStats}.
+
 -spec(wait(socket()) -> {ok, socket()} | {error, term()}).
 wait(Sock) ->
     receive
         {sock_ready, Sock, UpgradeFuns} ->
-            upgrade(Sock, UpgradeFuns)
+            upgrade(Sock, UpgradeFuns);
+        {sock_ready, Sock, UpgradeFuns, PeerStats} ->
+            %% Read now: a failed upgrade closes the socket.
+            RawIp = peer_ip(Sock),
+            Result = upgrade(Sock, UpgradeFuns),
+            ok = esockd_peer_stats:inc_upgraded(PeerStats, RawIp, Result, fun peer_ip/1),
+            Result
     end.
 
 -spec(upgrade(socket(), [esockd:sock_fun()]) -> {ok, socket()} | {error, term()}).
@@ -598,19 +608,7 @@ proxy_upgrade(Sock, Timeout) ->
         {error, Reason} -> {error, Reason}
     end.
 
-%% @doc proxy_upgrade/2 while a peer stats collection runs: count the socket
-%% under the source address from the header, or under the proxy's address
-%% when the header cannot be read. The acceptor adds the table to the args.
-proxy_upgrade(Sock, Timeout, PeerStats) ->
-    case proxy_upgrade(Sock, Timeout) of
-        {ok, NSock} = Ok ->
-            ok = esockd_peer_stats:inc_tab(PeerStats, peer_ip(NSock), accepted),
-            Ok;
-        Error ->
-            ok = esockd_peer_stats:inc_tab(PeerStats, peer_ip(Sock), closed_proxy_protocol_error),
-            Error
-    end.
-
+%% The peer address; the source address from the header for a proxy socket.
 peer_ip(Sock) ->
     case peername(Sock) of
         {ok, {Ip, _Port}} -> Ip;

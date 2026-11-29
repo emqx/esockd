@@ -30,13 +30,13 @@
 -export([type/1]).
 -export([controlling_process/2]).
 -export([getopts/2, setopts/2]).
--export([ready/3, wait/1]).
+-export([ready/3, ready/4, wait/1]).
 -export([fast_close/1]).
 -export([sockname/1, peername/1]).
 -export([peercert/1, peer_cert_subject/1, peer_cert_common_name/1, peersni/1]).
 
 %% Internal callbacks
--export([proxy_upgrade_fun/1, proxy_upgrade/2, proxy_upgrade/3]).
+-export([proxy_upgrade_fun/1, proxy_upgrade/2]).
 
 -export_type([socket/0]).
 
@@ -94,12 +94,30 @@ ready(Pid, Sock, UpgradeFuns) ->
     %% NOTE: See `esockd_transport:ready/3'.
     Pid ! {sock_ready, Sock, UpgradeFuns}.
 
+-spec ready(pid(), socket(), [esockd:sock_fun()], esockd_peer_stats:tab()) -> any().
+ready(Pid, Sock, UpgradeFuns, PeerStats) ->
+    %% NOTE: See `esockd_transport:ready/4'.
+    Pid ! {sock_ready, Sock, UpgradeFuns, PeerStats}.
+
 -spec wait(socket()) -> {ok, socket()} | {error, term()}.
 wait(Sock) ->
     %% NOTE: See `esockd_transport:wait/1'.
     receive
         {sock_ready, Sock, UpgradeFuns} ->
-            upgrade(Sock, UpgradeFuns)
+            upgrade(Sock, UpgradeFuns);
+        {sock_ready, Sock, UpgradeFuns, PeerStats} ->
+            RawIp = peer_ip(Sock),
+            Result = upgrade(Sock, UpgradeFuns),
+            ok = esockd_peer_stats:inc_upgraded(PeerStats, RawIp, Result, fun peer_ip/1),
+            Result
+    end.
+
+%% The peer address; the source address from the proxy protocol header when
+%% there is one (see peername/1).
+peer_ip(Sock) ->
+    case peername(Sock) of
+        {ok, {Ip, _Port}} -> Ip;
+        {error, _} -> undefined
     end.
 
 -spec upgrade(socket(), [esockd:sock_fun()]) -> {ok, socket()} | {error, term()}.
@@ -231,23 +249,6 @@ proxy_upgrade_fun(Opts) ->
 
 proxy_upgrade(Sock, Timeout) ->
     esockd_proxy_protocol:recv(?MODULE, Sock, Timeout).
-
-%% @doc proxy_upgrade/2 while a peer stats collection runs: count the socket
-%% under the source address from the header, or under the proxy's address
-%% when the header cannot be read. The acceptor adds the table to the args.
-proxy_upgrade(Sock, Timeout, PeerStats) ->
-    Result = proxy_upgrade(Sock, Timeout),
-    Tag = case Result of
-              {ok, _} -> accepted;
-              {error, _} -> closed_proxy_protocol_error
-          end,
-    %% peername/1 returns the source address from the header when there is one.
-    Ip = case peername(Sock) of
-             {ok, {Addr, _Port}} -> Addr;
-             {error, _} -> undefined
-         end,
-    ok = esockd_peer_stats:inc_tab(PeerStats, Ip, Tag),
-    Result.
 
 proxy_protocol_timeout(Opts) ->
     proplists:get_value(proxy_protocol_timeout, Opts, ?PROXY_RECV_TIMEOUT).

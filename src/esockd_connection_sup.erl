@@ -23,6 +23,7 @@
 -export([start_link/1, start_supervised/1, stop/1]).
 
 -export([ start_connection/4
+        , start_connection/5
         , count_connections/1
         ]).
 
@@ -106,11 +107,23 @@ set_options(Pid, Opts) ->
     (pid(), esockd_socket, esockd_socket:socket(), [esockd:sock_fun()]) ->
         {ok, Connection :: pid()} | ignore | {error, term()}.
 start_connection(Sup, TransportMod, Sock, UpgradeFuns) ->
+    start_connection(Sup, TransportMod, Sock, UpgradeFuns, undefined).
+
+%% @doc Start connection. With a peer stats table, the connection process
+%% counts the socket in it, under its peer address after the upgrades
+%% (for example the source address from a proxy protocol header).
+-spec start_connection(pid(), module(), term(), [esockd:sock_fun()],
+                       undefined | esockd_peer_stats:tab()) ->
+        {ok, Connection :: pid()} | ignore | {error, term()}.
+start_connection(Sup, TransportMod, Sock, UpgradeFuns, PeerStats) ->
     case call(Sup, {start_connection, TransportMod, Sock}) of
         {ok, ConnPid} ->
             %% Transfer controlling from acceptor to connection
             _ = TransportMod:controlling_process(Sock, ConnPid),
-            _ = TransportMod:ready(ConnPid, Sock, UpgradeFuns),
+            _ = case PeerStats of
+                    undefined -> TransportMod:ready(ConnPid, Sock, UpgradeFuns);
+                    _ -> TransportMod:ready(ConnPid, Sock, UpgradeFuns, PeerStats)
+                end,
             {ok, ConnPid};
         ignore ->
             ignore;
