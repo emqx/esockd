@@ -192,6 +192,7 @@ failed, for example a TLS handshake error.
 - The collection stops by itself after `duration` ms (default 60000).
   `esockd:stop_peer_stats/1` stops it earlier. The data is kept until the next
   start or `esockd:clear_peer_stats/1`, and does not change after the stop.
+  A read that overlaps the stop returns the data of the stopped collection.
 - The acceptors are told when a collection starts and stops. When none runs,
   an accepted socket costs nothing extra. While one runs, the acceptor reads
   the peer address and updates one ets counter.

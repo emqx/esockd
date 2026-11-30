@@ -142,18 +142,30 @@ collect(ListenerRef, Opts) when is_map(Opts) ->
         not is_atom(SortBy) ->
             {error, {invalid_opts, #{sort_by => SortBy}}};
         true ->
-            case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
-                {ok, Tab, Info} ->
-                    try scan(Tab, Top, SortBy) of
-                        Scan -> {ok, maps:merge(Info, Scan)}
-                    catch
-                        error:badarg ->
-                            %% Cleared or restarted while we read.
-                            {error, not_found}
-                    end;
-                {error, not_found} ->
-                    {error, not_found}
-            end
+            collect(ListenerRef, Top, SortBy, undefined)
+    end.
+
+%% A stop or the expiry replaces the table while a read can be scanning it
+%% (see freeze/1), and a restart or clear deletes it. The scan then fails
+%% with badarg. Read again when the collection has another table now, which
+%% is the frozen copy after a stop. Each retry needs a new table, so a read
+%% retries more than once only when the collection is also restarted while
+%% it reads.
+collect(ListenerRef, Top, SortBy, FailedTab) ->
+    case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
+        {ok, Tab, _Info} when Tab =:= FailedTab ->
+            %% Not expected: the server deletes a table only after it
+            %% replaced or removed it.
+            {error, not_found};
+        {ok, Tab, Info} ->
+            try scan(Tab, Top, SortBy) of
+                Scan -> {ok, maps:merge(Info, Scan)}
+            catch
+                error:badarg ->
+                    collect(ListenerRef, Top, SortBy, Tab)
+            end;
+        {error, not_found} ->
+            {error, not_found}
     end.
 
 %% @doc Count one event with `Tag' for a peer address, when a collection runs
@@ -283,7 +295,8 @@ stop_collection(Ref, State) ->
 %% A connection process can still hold the public table, for example while
 %% it waits for a proxy protocol header. Copy the rows to a protected table
 %% and delete the public one, so the result does not change after the stop:
-%% a late write fails, and inc_tab/3 ignores it.
+%% a late write fails, and inc_tab/3 ignores it. A read that was scanning
+%% the public table reads the frozen one again, see collect/4.
 freeze(Tab) ->
     Frozen = ets:new(?MODULE, [protected, ordered_set]),
     ok = copy_rows(ets:select(Tab, [{'_', [], ['$_']}], 1000), Frozen),
