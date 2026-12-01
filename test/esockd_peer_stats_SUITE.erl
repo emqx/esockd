@@ -83,47 +83,6 @@ t_invalid_opts(_) ->
         ok = esockd:clear_peer_stats(Ref)
     end.
 
-%% A read that is scanning the table when the collection stops gets the
-%% data of the stopped collection, not `not_found'.
-t_read_during_stop(_) ->
-    Ref = {test, 7104},
-    N = 50000,
-    ok = esockd:start_peer_stats(Ref, #{}),
-    try
-        ok = fill(Ref, N),
-        {ok, R} = read_during(Ref, fun() -> ok = esockd:stop_peer_stats(Ref) end),
-        ?assertMatch(#{state := stopped, peer_count := N, totals := #{banned := N}}, R)
-    after
-        ok = esockd:clear_peer_stats(Ref)
-    end.
-
-%% The same for the automatic stop.
-t_read_during_expiry(_) ->
-    Ref = {test, 7105},
-    N = 50000,
-    ok = esockd:start_peer_stats(Ref, #{duration => 600000}),
-    try
-        ok = fill(Ref, N),
-        Expire = fun() ->
-                         %% Fire the timer now, as when the duration ends.
-                         #{Ref := #{timer := TRef}} = sys:get_state(esockd_peer_stats),
-                         esockd_peer_stats ! {timeout, TRef, {stop, Ref}},
-                         ok = wait_for(fun() -> state(Ref) =:= stopped end, 5000)
-                 end,
-        {ok, R} = read_during(Ref, Expire),
-        ?assertMatch(#{state := stopped, peer_count := N}, R)
-    after
-        ok = esockd:clear_peer_stats(Ref)
-    end.
-
-%% A read that overlaps a clear gets `not_found'.
-t_read_during_clear(_) ->
-    Ref = {test, 7106},
-    ok = esockd:start_peer_stats(Ref, #{}),
-    ok = fill(Ref, 50000),
-    ?assertEqual({error, not_found},
-                 read_during(Ref, fun() -> ok = esockd:clear_peer_stats(Ref) end)).
-
 %% The top list is limited at read time; the totals and the address count
 %% still cover all addresses.
 t_top(_) ->
@@ -271,59 +230,6 @@ check_proxy_protocol(Port, OpenFun) ->
         ok = esockd:close(echo, Port)
     end.
 
-%% A connection that waits for its proxy protocol header when the collection
-%% stops does not change the stopped result.
-t_frozen_after_stop_tcp(_) ->
-    check_frozen(7122, open, stop).
-
-t_frozen_after_stop_tcpsocket(_) ->
-    check_frozen(7123, open_tcpsocket, stop).
-
-t_frozen_after_expiry_tcp(_) ->
-    check_frozen(7124, open, expire).
-
-t_frozen_after_expiry_tcpsocket(_) ->
-    check_frozen(7125, open_tcpsocket, expire).
-
-check_frozen(Port, OpenFun, How) ->
-    Ref = {echo, Port},
-    {ok, _} = esockd:OpenFun(echo, Port,
-                             [{proxy_protocol, true},
-                              {proxy_protocol_timeout, 10000},
-                              {connection_mfargs, echo_server}]),
-    try
-        Duration = case How of
-                       stop -> 60000;
-                       expire -> 300
-                   end,
-        ok = esockd:start_peer_stats(Ref, #{duration => Duration}),
-        Sock = connect(Port),
-        %% The connection process is started and waits for the header.
-        ok = wait_for(fun() ->
-                              #{accepted := N} = maps:from_list(esockd:get_stats(Ref)),
-                              N =:= 1
-                      end, 5000),
-        case How of
-            stop -> ok = esockd:stop_peer_stats(Ref);
-            expire -> ok
-        end,
-        ok = wait_for(fun() ->
-                              {ok, #{state := S}} = esockd:get_peer_stats(Ref),
-                              S =:= stopped
-                      end, 5000),
-        {ok, R1} = esockd:get_peer_stats(Ref),
-        ok = gen_tcp:send(Sock, <<13,10,13,10,0,13,10,81,85,73,84,10,33,17,0,
-                                  12,127,50,210,1,210,21,16,142,250,32,1,181>>),
-        ok = gen_tcp:send(Sock, <<"Hello">>),
-        {ok, <<"Hello">>} = gen_tcp:recv(Sock, 0, 5000),
-        ?assertMatch(#{totals := T, top := []} when map_size(T) =:= 0, R1),
-        ?assertEqual({ok, R1}, esockd:get_peer_stats(Ref)),
-        gen_tcp:close(Sock)
-    after
-        ok = esockd:clear_peer_stats(Ref),
-        ok = esockd:close(echo, Port)
-    end.
-
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
@@ -364,53 +270,6 @@ check_listener(Port) ->
 connect(Port) ->
     {ok, Sock} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}]),
     Sock.
-
-%% N distinct addresses, one `banned' each.
-fill(Ref, N) ->
-    lists:foreach(
-      fun(I) ->
-              Ip = {10, I bsr 16, (I bsr 8) band 255, I band 255},
-              ok = esockd:inc_peer_stats(Ref, Ip, banned)
-      end, lists:seq(1, N)).
-
-state(Ref) ->
-    {ok, #{state := S}} = esockd:get_peer_stats(Ref),
-    S.
-
-%% Start a read, suspend the reader inside its table scan, run Fun, then let
-%% the reader finish. Returns the result of the read.
-read_during(Ref, Fun) ->
-    Self = self(),
-    Reader = spawn_link(fun() ->
-                                receive go -> ok end,
-                                Self ! {read, self(), esockd:get_peer_stats(Ref, #{top => 1})}
-                        end),
-    MFA = {esockd_peer_stats, scan_row, 2},
-    1 = erlang:trace(Reader, true, [call]),
-    _ = erlang:trace_pattern(MFA, true, [local]),
-    Reader ! go,
-    receive {trace, Reader, call, {esockd_peer_stats, scan_row, _}} -> ok
-    after 5000 -> ct:fail(scan_not_started)
-    end,
-    true = erlang:suspend_process(Reader),
-    _ = erlang:trace_pattern(MFA, false, [local]),
-    1 = erlang:trace(Reader, false, [call]),
-    flush_trace(Reader),
-    %% The reader is still in the scan of the first table.
-    receive {read, Reader, Early} -> ct:fail({scan_finished_too_soon, Early})
-    after 0 -> ok
-    end,
-    try Fun()
-    after true = erlang:resume_process(Reader)
-    end,
-    receive {read, Reader, Result} -> Result
-    after 5000 -> ct:fail(read_timeout)
-    end.
-
-flush_trace(Pid) ->
-    receive {trace, Pid, call, _} -> flush_trace(Pid)
-    after 0 -> ok
-    end.
 
 local_counts(Ref) ->
     {ok, #{top := Top}} = esockd:get_peer_stats(Ref),

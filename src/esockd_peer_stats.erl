@@ -34,7 +34,11 @@
 %% `top' addresses.
 %%
 %% The data of a stopped collection is kept until the next start or clear,
-%% so it can be read after the collection ends.
+%% so it can be read after the collection ends. It can still change for a
+%% short time after the stop: a connection process that is in its upgrades
+%% (proxy protocol, TLS) when the collection stops counts its socket when the
+%% upgrades end. Wait for the upgrade timeouts, 15 s by default, before the
+%% final read.
 -module(esockd_peer_stats).
 
 -behaviour(gen_server).
@@ -119,7 +123,8 @@ start(ListenerRef, Opts) when is_map(Opts) ->
             {error, {invalid_opts, #{duration => Duration}}}
     end.
 
-%% @doc Stop a running collection. The data is kept for `collect/2'.
+%% @doc Stop a running collection. The data is kept for `collect/2'. A
+%% socket that is still in its upgrades is counted when they end.
 -spec stop(listener_ref()) -> ok.
 stop(ListenerRef) ->
     gen_server:call(?SERVER, {stop, ListenerRef}, infinity).
@@ -142,30 +147,18 @@ collect(ListenerRef, Opts) when is_map(Opts) ->
         not is_atom(SortBy) ->
             {error, {invalid_opts, #{sort_by => SortBy}}};
         true ->
-            collect(ListenerRef, Top, SortBy, undefined)
-    end.
-
-%% A stop or the expiry replaces the table while a read can be scanning it
-%% (see freeze/1), and a restart or clear deletes it. The scan then fails
-%% with badarg. Read again when the collection has another table now, which
-%% is the frozen copy after a stop. Each retry needs a new table, so a read
-%% retries more than once only when the collection is also restarted while
-%% it reads.
-collect(ListenerRef, Top, SortBy, FailedTab) ->
-    case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
-        {ok, Tab, _Info} when Tab =:= FailedTab ->
-            %% Not expected: the server deletes a table only after it
-            %% replaced or removed it.
-            {error, not_found};
-        {ok, Tab, Info} ->
-            try scan(Tab, Top, SortBy) of
-                Scan -> {ok, maps:merge(Info, Scan)}
-            catch
-                error:badarg ->
-                    collect(ListenerRef, Top, SortBy, Tab)
-            end;
-        {error, not_found} ->
-            {error, not_found}
+            case gen_server:call(?SERVER, {info, ListenerRef}, infinity) of
+                {ok, Tab, Info} ->
+                    try scan(Tab, Top, SortBy) of
+                        Scan -> {ok, maps:merge(Info, Scan)}
+                    catch
+                        error:badarg ->
+                            %% Cleared or restarted while we read.
+                            {error, not_found}
+                    end;
+                {error, not_found} ->
+                    {error, not_found}
+            end
     end.
 
 %% @doc Count one event with `Tag' for a peer address, when a collection runs
@@ -279,35 +272,17 @@ handle_info(_Info, State) ->
 
 stop_collection(Ref, State) ->
     case State of
-        #{Ref := C = #{state := running, timer := TRef, tab := Tab}} ->
+        #{Ref := C = #{state := running, timer := TRef}} ->
             _ = erlang:cancel_timer(TRef),
             true = ets:delete(?REG, Ref),
             ok = notify_acceptors(Ref, undefined),
             StoppedAt = erlang:system_time(millisecond),
             State#{Ref := C#{state := stopped,
                              timer := undefined,
-                             stopped_at := StoppedAt,
-                             tab := freeze(Tab)}};
+                             stopped_at := StoppedAt}};
         _ ->
             State
     end.
-
-%% A connection process can still hold the public table, for example while
-%% it waits for a proxy protocol header. Copy the rows to a protected table
-%% and delete the public one, so the result does not change after the stop:
-%% a late write fails, and inc_tab/3 ignores it. A read that was scanning
-%% the public table reads the frozen one again, see collect/4.
-freeze(Tab) ->
-    Frozen = ets:new(?MODULE, [protected, ordered_set]),
-    ok = copy_rows(ets:select(Tab, [{'_', [], ['$_']}], 1000), Frozen),
-    true = ets:delete(Tab),
-    Frozen.
-
-copy_rows('$end_of_table', _To) ->
-    ok;
-copy_rows({Rows, Cont}, To) ->
-    true = ets:insert(To, Rows),
-    copy_rows(ets:select(Cont), To).
 
 delete_collection(Ref, State0) ->
     State = stop_collection(Ref, State0),
