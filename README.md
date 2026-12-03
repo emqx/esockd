@@ -87,6 +87,7 @@ Option:
                     | {max_connections, pos_integer()}
                     | {max_conn_rate, pos_integer()}
                     | {tarpit, #{size := non_neg_integer(), delay := pos_integer()}}
+                    | {access_event_handler, undefined | {function(), list()}}
                     | {access_rules, [esockd_access:rule()]}
                     | {shutdown, brutal_kill | infinity | pos_integer()}
                     | tune_buffer | {tune_buffer, boolean()}
@@ -192,6 +193,48 @@ in the tarpit. The number held right now:
 
 The tarpit applies to `tcp`, `ssl` and `tcpsocket` listeners, not to `dtls`.
 At present it holds only sockets refused by the rate limit.
+
+### Access events
+
+The `access_event_handler` option (off by default) reports the outcome of each
+accepted socket, with the client address. Use it to find the sources behind a
+reconnect storm, without tracing the node:
+
+    Tab = ets:new(access_events, [public, set, {write_concurrency, true}]),
+    Count = fun(Event, Meta, T) ->
+                    IP = case Meta of
+                             #{peer := {Addr, _Port}} -> Addr;
+                             #{} -> undefined
+                         end,
+                    ets:update_counter(T, {IP, Event}, 1, {{IP, Event}, 0})
+            end,
+    esockd:set_options({echo, 5000}, [{access_event_handler, {Count, [Tab]}}]).
+
+The acceptor calls `apply(Fun, [Event, Meta | Args])`:
+
+- `Event` is the name of the counter in `esockd:get_stats/1` that the socket
+  adds to: `accepted`, `closed_rate_limited`, `closed_rate_limited_tarpit`,
+  `closed_forbidden`, `closed_early`, and so on.
+- `Meta` is `#{listener => ListenerRef, peer => {IP, Port} | undefined}`.
+  `closed_early`, `closed_sys_limit` and `closed_other_reasons` group several
+  reasons, so their `Meta` also has `reason`. `peer` is `undefined` when accept
+  failed before there was a socket, or when the address could not be read.
+
+Notes:
+
+- `Fun` can be an anonymous function, for an ad-hoc handler from a remote
+  shell. A handler that must survive a code reload is a remote function:
+  `fun Mod:Fun/Arity`.
+- The handler runs in the acceptor, for each socket. A slow handler slows
+  accepting. A handler that raises an exception is logged once per acceptor;
+  the socket is handled as without a handler.
+- `peer` is the address of the TCP connection. With `proxy_protocol`, it is the
+  proxy's address. The acceptor reports `accepted` when it hands the socket to
+  the connection process, before the proxy header and the TLS handshake are
+  read.
+- `esockd:set_options/2` restarts the acceptors, so the handler takes effect
+  for the sockets accepted after the call. Set it to `undefined` to turn it off.
+- It applies to `tcp`, `ssl` and `tcpsocket` listeners, not to `dtls` or `udp`.
 
 ### Close a listener
 

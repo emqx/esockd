@@ -593,6 +593,48 @@ t_tarpit(_) ->
         ok = esockd:close(echo, 6010)
     end.
 
+%% The handler is set and removed with set_options/2, which restarts the
+%% acceptors.
+t_access_event_handler(_) ->
+    LRef = {echo, 6011},
+    Self = self(),
+    Handler = {fun(Event, Meta, To) -> To ! {access_event, Event, Meta} end, [Self]},
+    {ok, _LSup} = esockd:open(echo, 6011, [{acceptors, 2}, {connection_mfargs, echo_server}]),
+    try
+        Connect = fun() ->
+                          {ok, Sock} = gen_tcp:connect("127.0.0.1", 6011, [binary, {active, false}]),
+                          ok = gen_tcp:send(Sock, <<"ping">>),
+                          {ok, <<"ping">>} = gen_tcp:recv(Sock, 0, 2000),
+                          {ok, Addr} = inet:sockname(Sock),
+                          ok = gen_tcp:close(Sock),
+                          Addr
+                  end,
+        _ = Connect(),
+        ok = assert_no_access_event(),
+        ok = esockd:set_options(LRef, [{access_event_handler, Handler}]),
+        Addr = Connect(),
+        receive
+            {access_event, accepted, Meta} ->
+                ?assertEqual(#{listener => LRef, peer => Addr}, Meta)
+        after
+            2000 -> ct:fail(no_access_event)
+        end,
+        ok = esockd:set_options(LRef, [{access_event_handler, undefined}]),
+        _ = Connect(),
+        ok = assert_no_access_event(),
+        ?assertMatch({error, #{error := invalid_access_event_handler}},
+                     esockd:set_options(LRef, [{access_event_handler, {fun(_) -> ok end, []}}]))
+    after
+        ok = esockd:close(echo, 6011)
+    end.
+
+assert_no_access_event() ->
+    receive
+        {access_event, _, _} = Msg -> ct:fail({unexpected, Msg})
+    after
+        200 -> ok
+    end.
+
 t_update_options_limiter(_) ->
     {ok, _LSup} = esockd:open(echo, 6000,
                               [{limiter, #{module => esockd_limiter, capacity => 100, interval => 1}},

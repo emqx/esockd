@@ -122,6 +122,7 @@ start(PortNumber, Limiter, Opts, Config) ->
         _UpgradeFuns = [],
         Limiter,
         Tarpit,
+        maps:get(event_handler, Opts, undefined),
         LSock
     ),
     #{lsock => LSock, acceptor => AccPid, tarpit => Holder}.
@@ -365,6 +366,96 @@ t_tarpit_check_options(_Config) ->
     ?assertMatch({error, #{error := invalid_tarpit}},
                  esockd_acceptor_sup:check_options(
                    tcpsocket, [{tarpit, #{size => 1}}])).
+
+%% The handler gets each outcome with the listener and the client address.
+t_event_handler_accepted(Config) ->
+    Port = ?PORT,
+    Opts = #{event_handler => event_handler(self())},
+    Server = start(Port, no_rate_limit(), Opts, Config),
+    {ok, Sock} = connect(Port),
+    try
+        {ok, ClientAddr} = inet:sockname(Sock),
+        ?assertEqual({accepted, #{listener => {tcp, Port}, peer => ClientAddr}},
+                     recv_event()),
+        ok = wait_for_counter(Config, ?COUNTER_ACCEPTED, 1, 2000)
+    after
+        disconnect(Sock),
+        stop(Server)
+    end.
+
+%% A refused socket is reported with its address, held or closed.
+t_event_handler_refused(Config) ->
+    Port = ?PORT,
+    Opts = #{event_handler => event_handler(self()),
+             tarpit => #{size => 1, delay => 60000}},
+    Server = start(Port, pause_then_allow(60000), Opts, Config),
+    try
+        {ok, Sock1} = connect(Port),
+        {ok, Addr1} = inet:sockname(Sock1),
+        ?assertEqual({closed_rate_limited_tarpit, #{listener => {tcp, Port}, peer => Addr1}},
+                     recv_event()),
+        {ok, Sock2} = connect(Port),
+        {ok, Addr2} = inet:sockname(Sock2),
+        ?assertEqual({closed_rate_limited, #{listener => {tcp, Port}, peer => Addr2}},
+                     recv_event())
+    after
+        stop(Server)
+    end.
+
+%% An event that groups several reasons carries the reason.
+t_event_handler_reason(Config) ->
+    Port = ?PORT,
+    Opts = #{event_handler => event_handler(self()),
+             start_connection_result => {error, econnreset}},
+    Server = start(Port, no_rate_limit(), Opts, Config),
+    {ok, Sock} = connect(Port),
+    try
+        {ok, ClientAddr} = inet:sockname(Sock),
+        ?assertEqual({closed_early, #{listener => {tcp, Port}, peer => ClientAddr,
+                                      reason => econnreset}},
+                     recv_event())
+    after
+        disconnect(Sock),
+        stop(Server)
+    end.
+
+%% A crashing handler does not stop the acceptor.
+t_event_handler_crash(Config) ->
+    Port = ?PORT,
+    Opts = #{event_handler => {fun(_Event, _Meta) -> error(oops) end, []}},
+    #{acceptor := Acceptor} = Server = start(Port, no_rate_limit(), Opts, Config),
+    try
+        {ok, Sock1} = connect(Port),
+        {ok, Sock2} = connect(Port),
+        ok = wait_for_counter(Config, ?COUNTER_ACCEPTED, 2, 2000),
+        ?assert(is_process_alive(Acceptor)),
+        disconnect(Sock1),
+        disconnect(Sock2)
+    after
+        stop(Server)
+    end.
+
+t_event_handler_check_options(_Config) ->
+    Check = fun(Opts) -> esockd_acceptor_sup:check_options(tcp, Opts) end,
+    ok = Check([{access_event_handler, undefined}]),
+    ok = Check([{access_event_handler, {fun(_, _) -> ok end, []}}]),
+    ok = Check([{access_event_handler, {fun(_, _, _) -> ok end, [x]}}]),
+    lists:foreach(
+      fun(Bad) ->
+              ?assertMatch({error, #{error := invalid_access_event_handler}},
+                           Check([{access_event_handler, Bad}]))
+      end,
+      [{fun erlang:display/1, []}, {fun(_, _) -> ok end, x}, {m, f, []}, fun(_, _) -> ok end]).
+
+event_handler(Pid) ->
+    {fun(Event, Meta, To) -> To ! {access_event, Event, Meta} end, [Pid]}.
+
+recv_event() ->
+    receive
+        {access_event, Event, Meta} -> {Event, Meta}
+    after
+        2000 -> ct:fail(no_access_event)
+    end.
 
 %% Failed to spawn new connection process
 t_error_when_spawn(Config) ->
