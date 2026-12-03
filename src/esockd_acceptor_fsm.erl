@@ -20,7 +20,7 @@
 
 -include("esockd.hrl").
 
--export([start_link/7]).
+-export([start_link/7, start_link/8]).
 
 %% state callbacks
 -export([handle_event/4]).
@@ -61,6 +61,7 @@
     upgrade_funs :: [esockd:sock_fun()],
     conn_limiter :: undefined | esockd_generic_limiter:limiter(),
     tarpit :: undefined | esockd_tarpit:handle(),
+    event_handler :: undefined | esockd:access_event_handler(),
     listener :: pid(),
     conn_sup :: pid()
                 %% NOTE: Only for tests
@@ -79,9 +80,24 @@
 ) ->
     {ok, pid()} | {error, term()}.
 start_link(ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, LSock) ->
+    start_link(ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, undefined, LSock).
+
+%% @doc Start an acceptor that reports each socket outcome to `EventHandler'.
+-spec start_link(
+    esockd:listener_ref(),
+    pid(),
+    {module(), _Options},
+    [esockd:sock_fun()],
+    esockd_generic_limiter:limiter(),
+    undefined | esockd_tarpit:handle(),
+    undefined | esockd:access_event_handler(),
+    _ListenSocket
+) ->
+    {ok, pid()} | {error, term()}.
+start_link(ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, EventHandler, LSock) ->
     gen_statem:start_link(
         ?MODULE,
-        [ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, LSock],
+        [ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, EventHandler, LSock],
         []
     ).
 
@@ -92,7 +108,7 @@ start_link(ListenerRef, ConnSup, ModOpts, UpgradeFuns, Limiter, Tarpit, LSock) -
 callback_mode() ->
     handle_event_function.
 
-init([ListenerRef, ConnSup, {Mod, Opts}, UpgradeFuns, Limiter, Tarpit, LSock]) ->
+init([ListenerRef, ConnSup, {Mod, Opts}, UpgradeFuns, Limiter, Tarpit, EventHandler, LSock]) ->
     _ = erlang:process_flag(trap_exit, true),
     {_Mod, Listener} = esockd_server:get_listener_prop(ListenerRef, listener),
     Ctx = Mod:init(LSock, Opts),
@@ -102,6 +118,7 @@ init([ListenerRef, ConnSup, {Mod, Opts}, UpgradeFuns, Limiter, Tarpit, LSock]) -
         upgrade_funs = UpgradeFuns,
         conn_limiter = Limiter,
         tarpit = Tarpit,
+        event_handler = EventHandler,
         listener = Listener,
         conn_sup = ConnSup
     },
@@ -158,19 +175,24 @@ handle_info(Type, Content, State, _D) ->
                           event_content => Content}),
     keep_state_and_data.
 
-handle_accepted(Sock, waiting, D = #d{conn_limiter = Limiter}) ->
+handle_accepted(Sock, State, D) ->
+    %% Read before the socket can be closed.
+    Peer = peer(D, Sock),
+    handle_accepted(Sock, Peer, State, D).
+
+handle_accepted(Sock, Peer, waiting, D = #d{conn_limiter = Limiter}) ->
     case esockd_generic_limiter:consume(1, Limiter) of
         {ok, NLimiter} ->
             ND = D#d{conn_limiter = NLimiter},
-            _ = handle_socket(Sock, ND),
+            _ = handle_socket(Sock, Peer, ND),
             enter_waiting(ND);
         {pause, PauseTime, NLimiter} ->
-            _ = inc_stats(D, refuse(D, Sock)),
+            _ = inc_stats(D, Peer, refuse(D, Sock)),
             ND = D#d{conn_limiter = NLimiter},
             enter_suspending(ND, PauseTime)
     end;
-handle_accepted(Sock, suspending, D) ->
-    _ = inc_stats(D, refuse(D, Sock)),
+handle_accepted(Sock, Peer, suspending, D) ->
+    _ = inc_stats(D, Peer, refuse(D, Sock)),
     {next_state, suspending, D, {next_event, internal, accept}}.
 
 enter_waiting(D) ->
@@ -184,6 +206,7 @@ enter_suspending(D, Timeout) ->
 
 handle_socket(
     Sock,
+    Peer,
     D = #d{
         modctx = {Mod, Ctx},
         upgrade_funs = UpgradeFuns,
@@ -195,20 +218,20 @@ handle_socket(
             case start_connection(ConnSup, TransportMod, NSock, UpgradeFuns) of
                 {ok, _Pid} ->
                     %% Inc accepted stats.
-                    inc_stats(D, accepted);
+                    inc_stats(D, Peer, accepted);
                 ignore ->
                     close(D, NSock),
-                    inc_stats(D, ignore);
+                    inc_stats(D, Peer, ignore);
                 {error, Reason} ->
                     maybe_log_start_error(Reason, D),
                     maybe_close(D, NSock, Reason),
-                    inc_stats(D, Reason)
+                    inc_stats(D, Peer, Reason)
             end;
         {error, Reason} ->
             %% the socket became invalid before
             %% starting the owner process
             maybe_close(D, Sock, Reason),
-            inc_stats(D, Reason)
+            inc_stats(D, Peer, Reason)
     end.
 
 terminate(normal, _StateName, _) ->
@@ -307,9 +330,61 @@ format_sockname(#d{modctx = {Mod, Ctx}}) ->
             Reason
     end.
 
-inc_stats(#d{listener_ref = ListenerRef}, Tag) ->
-    _ = esockd_server:inc_stats(ListenerRef, counter(Tag), 1),
-    ok.
+%% An accept error, before there is a socket.
+inc_stats(D, Tag) ->
+    inc_stats(D, undefined, Tag).
+
+inc_stats(#d{listener_ref = ListenerRef} = D, Peer, Tag) ->
+    Event = counter(Tag),
+    _ = esockd_server:inc_stats(ListenerRef, Event, 1),
+    notify(D, Event, Peer, Tag).
+
+%% The peer address is read only when there is an event handler.
+peer(#d{event_handler = undefined}, _Sock) ->
+    undefined;
+peer(#d{modctx = {Mod, _}}, Sock) ->
+    case Mod:peername(Sock) of
+        {ok, Peer} -> Peer;
+        {error, _} -> undefined
+    end.
+
+notify(#d{event_handler = undefined}, _Event, _Peer, _Tag) ->
+    ok;
+notify(#d{event_handler = {Fun, Args}, listener_ref = ListenerRef}, Event, Peer, Tag) ->
+    Meta = event_meta(Event, Tag, #{listener => ListenerRef, peer => Peer}),
+    try
+        _ = apply(Fun, [Event, Meta | Args]),
+        ok
+    catch
+        Class:Reason:Stacktrace ->
+            log_handler_crash(ListenerRef, Class, Reason, Stacktrace)
+    end.
+
+%% These events group several reasons, so pass the reason too.
+-spec event_meta(esockd:access_event(), term(), esockd:access_event_meta()) ->
+    esockd:access_event_meta().
+event_meta(Event, Tag, Meta) when Event =:= ?ARG_CLOSED_EARLY;
+                                  Event =:= ?ARG_CLOSED_SYS_LIMIT;
+                                  Event =:= ?ARG_CLOSED_OTHER_REASONS ->
+    Meta#{reason => Tag};
+event_meta(_Event, _Tag, Meta) ->
+    Meta.
+
+%% Logged once per acceptor, so a broken handler does not flood the log.
+%% The flag is in the process dictionary: esockd:set_options/2 restarts the
+%% acceptors, so a handler set again, or a new one, is logged again.
+log_handler_crash(ListenerRef, Class, Reason, Stacktrace) ->
+    case get(esockd_access_event_handler_crashed) of
+        true ->
+            ok;
+        undefined ->
+            put(esockd_access_event_handler_crashed, true),
+            logger:log(error, #{msg => "esockd_access_event_handler_crashed",
+                                listener => ListenerRef,
+                                exception => Class,
+                                reason => Reason,
+                                stacktrace => Stacktrace})
+    end.
 
 counter(accepted) -> ?ARG_ACCEPTED;
 counter(emfile) -> ?ARG_CLOSED_SYS_LIMIT;

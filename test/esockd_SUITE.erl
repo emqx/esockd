@@ -593,6 +593,92 @@ t_tarpit(_) ->
         ok = esockd:close(echo, 6010)
     end.
 
+%% The handler is set and removed with set_options/2, which restarts the
+%% acceptors.
+t_access_event_handler(_) ->
+    LRef = {echo, 6011},
+    Self = self(),
+    Handler = {fun(Event, Meta, To) -> To ! {access_event, Event, Meta} end, [Self]},
+    {ok, _LSup} = esockd:open(echo, 6011, [{acceptors, 2}, {connection_mfargs, echo_server}]),
+    try
+        Connect = fun() ->
+                          {ok, Sock} = gen_tcp:connect("127.0.0.1", 6011, [binary, {active, false}]),
+                          ok = gen_tcp:send(Sock, <<"ping">>),
+                          {ok, <<"ping">>} = gen_tcp:recv(Sock, 0, 2000),
+                          {ok, Addr} = inet:sockname(Sock),
+                          ok = gen_tcp:close(Sock),
+                          Addr
+                  end,
+        _ = Connect(),
+        ok = assert_no_access_event(),
+        ok = esockd:set_options(LRef, [{access_event_handler, Handler}]),
+        Addr = Connect(),
+        receive
+            {access_event, accepted, Meta} ->
+                ?assertEqual(#{listener => LRef, peer => Addr}, Meta)
+        after
+            2000 -> ct:fail(no_access_event)
+        end,
+        ok = esockd:set_options(LRef, [{access_event_handler, undefined}]),
+        _ = Connect(),
+        ok = assert_no_access_event(),
+        ?assertMatch({error, #{error := invalid_access_event_handler}},
+                     esockd:set_options(LRef, [{access_event_handler, {fun(_) -> ok end, []}}]))
+    after
+        ok = esockd:close(echo, 6011)
+    end.
+
+%% A crashing handler is logged once per acceptor, and again after
+%% set_options/2 restarts the acceptors.
+t_access_event_handler_crash_log(_) ->
+    LRef = {echo, 6012},
+    Crash = {fun(_Event, _Meta) -> error(oops) end, []},
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{config => #{pid => self()}}),
+    {ok, _LSup} = esockd:open(echo, 6012, [{acceptors, 1},
+                                           {connection_mfargs, echo_server},
+                                           {access_event_handler, Crash}]),
+    Connect = fun() ->
+                      {ok, Sock} = gen_tcp:connect("127.0.0.1", 6012, [binary, {active, false}]),
+                      ok = gen_tcp:send(Sock, <<"ping">>),
+                      {ok, <<"ping">>} = gen_tcp:recv(Sock, 0, 2000),
+                      ok = gen_tcp:close(Sock)
+              end,
+    try
+        ok = Connect(),
+        ok = Connect(),
+        ?assertEqual(1, count_handler_crash_logs()),
+        ok = esockd:set_options(LRef, [{access_event_handler, undefined}]),
+        ok = Connect(),
+        ?assertEqual(0, count_handler_crash_logs()),
+        ok = esockd:set_options(LRef, [{access_event_handler, Crash}]),
+        ok = Connect(),
+        ok = Connect(),
+        ?assertEqual(1, count_handler_crash_logs())
+    after
+        ok = esockd:close(echo, 6012),
+        ok = logger:remove_handler(?FUNCTION_NAME)
+    end.
+
+%% logger handler callback
+log(#{msg := {report, #{msg := "esockd_access_event_handler_crashed"}}}, #{config := #{pid := Pid}}) ->
+    Pid ! handler_crash_logged;
+log(_LogEvent, _Config) ->
+    ok.
+
+count_handler_crash_logs() ->
+    receive
+        handler_crash_logged -> 1 + count_handler_crash_logs()
+    after
+        200 -> 0
+    end.
+
+assert_no_access_event() ->
+    receive
+        {access_event, _, _} = Msg -> ct:fail({unexpected, Msg})
+    after
+        200 -> ok
+    end.
+
 t_update_options_limiter(_) ->
     {ok, _LSup} = esockd:open(echo, 6000,
                               [{limiter, #{module => esockd_limiter, capacity => 100, interval => 1}},
