@@ -215,7 +215,7 @@ The acceptor calls `apply(Fun, [Event, Meta | Args])`:
 - `Event` is the name of the counter in `esockd:get_stats/1` that the socket
   adds to: `accepted`, `closed_rate_limited`, `closed_rate_limited_tarpit`,
   `closed_forbidden`, `closed_early`, and so on.
-- `Meta` is `#{listener => ListenerRef, peer => {IP, Port} | undefined}`.
+- `Meta` (`esockd:access_event_meta()`) is `#{listener => ListenerRef, peer => {IP, Port} | undefined}`.
   `closed_early`, `closed_sys_limit` and `closed_other_reasons` group several
   reasons, so their `Meta` also has `reason`. `peer` is `undefined` when accept
   failed before there was a socket, or when the address could not be read.
@@ -227,7 +227,8 @@ Notes:
   `fun Mod:Fun/Arity`.
 - The handler runs in the acceptor, for each socket. A slow handler slows
   accepting. A handler that raises an exception is logged once per acceptor;
-  the socket is handled as without a handler.
+  the socket is handled as without a handler. After `esockd:set_options/2`,
+  which restarts the acceptors, a crash is logged again.
 - `peer` is the address of the TCP connection. With `proxy_protocol`, it is the
   proxy's address. The acceptor reports `accepted` when it hands the socket to
   the connection process, before the proxy header and the TLS handshake are

@@ -361,6 +361,8 @@ notify(#d{event_handler = {Fun, Args}, listener_ref = ListenerRef}, Event, Peer,
     end.
 
 %% These events group several reasons, so pass the reason too.
+-spec event_meta(esockd:access_event(), term(), esockd:access_event_meta()) ->
+    esockd:access_event_meta().
 event_meta(Event, Tag, Meta) when Event =:= ?ARG_CLOSED_EARLY;
                                   Event =:= ?ARG_CLOSED_SYS_LIMIT;
                                   Event =:= ?ARG_CLOSED_OTHER_REASONS ->
@@ -369,6 +371,8 @@ event_meta(_Event, _Tag, Meta) ->
     Meta.
 
 %% Logged once per acceptor, so a broken handler does not flood the log.
+%% The flag is in the process dictionary: esockd:set_options/2 restarts the
+%% acceptors, so a handler set again, or a new one, is logged again.
 log_handler_crash(ListenerRef, Class, Reason, Stacktrace) ->
     case get(esockd_access_event_handler_crashed) of
         true ->

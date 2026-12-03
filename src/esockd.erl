@@ -94,6 +94,7 @@
              , sock_fun/0
              , access_event_handler/0
              , access_event/0
+             , access_event_meta/0
              , mfargs/0
              , option/0
              , listen_on/0
@@ -116,6 +117,12 @@
                       | closed_early
                       | closed_forbidden
                       | closed_other_reasons).
+%% `peer' is undefined when accept failed before there was a socket, or when
+%% the address could not be read. `reason' is set for closed_early,
+%% closed_sys_limit and closed_other_reasons, which group several reasons.
+-type(access_event_meta() :: #{listener := listener_ref(),
+                               peer := undefined | {inet:ip_address(), inet:port_number()},
+                               reason => term()}).
 %% Called as `apply(Fun, [Event, Meta | Args])' in the acceptor, see README.
 -type(access_event_handler() :: {function(), list()}).
 -type(conn_limit() :: map() | {pos_integer(), pos_integer()}).
