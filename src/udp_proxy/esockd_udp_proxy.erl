@@ -71,10 +71,16 @@ send(ProxyId, Data) ->
     gen_server:cast(ProxyId, {send, Data}).
 
 close(ProxyId) ->
-    case erlang:is_process_alive(ProxyId) of
-        true ->
-            gen_server:call(ProxyId, close);
-        _ ->
+    try gen_server:call(ProxyId, close) of
+        ok -> ok
+    catch
+        exit:{Reason, {gen_server, call, _}} when
+            Reason =:= noproc; Reason =:= normal; Reason =:= shutdown; Reason =:= killed
+        ->
+            ok;
+        exit:{{shutdown, _}, {gen_server, call, _}} ->
+            ok;
+        exit:{{nodedown, _}, {gen_server, call, _}} ->
             ok
     end.
 
@@ -248,15 +254,10 @@ detach(
     erlang:demonitor(Ref),
 
     Result = esockd_udp_proxy_db:detach(Mod, CId),
-    case Clear andalso Result of
+    case Clear andalso Result andalso (node(Pid) =/= node() orelse is_process_alive(Pid)) of
         true ->
-            case erlang:is_process_alive(Pid) of
-                true ->
-                    esockd_udp_proxy_connection:close(Mod, Pid, CState);
-                _ ->
-                    ok
-            end;
-        _ ->
+            esockd_udp_proxy_connection:close(Mod, Pid, CState);
+        false ->
             ok
     end,
     State#{connection_id := undefined, connection_pid := undefined, connection_ref := undefined}.
