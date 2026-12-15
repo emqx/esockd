@@ -42,4 +42,3 @@ loop(Transport, Sock, Resp) ->
         {error, Reason} ->
             exit({shutdown, Reason})
 	end.
-
