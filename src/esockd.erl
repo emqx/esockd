@@ -135,6 +135,7 @@
                 | {connection_mfargs, mfargs()}
                 | {access_rules, [esockd_access:rule()]}
                 | {shutdown, brutal_kill | infinity | pos_integer()}
+                | {classify_shutdown, undefined | fun((term()) -> atom())}
                 | tune_buffer | {tune_buffer, boolean()}
                 | proxy_protocol | {proxy_protocol, boolean()}
                 | {proxy_protocol_timeout, timeout()}

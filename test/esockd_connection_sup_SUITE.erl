@@ -61,6 +61,78 @@ t_shutdown_connection_count(_) ->
                           ?assertEqual([{foo, 1}, {ssl_error, 1}], lists:sort(Counts))
                   end).
 
+%% A connection that exits with an unidentified `{shutdown, Reason}' is
+%% reported at error level, unless `classify_shutdown' returns an atom for
+%% it: then that atom is counted, and nothing is reported.
+t_classify_shutdown(_) ->
+    Classify = fun({closed, _}) -> closed;
+                  ({bad, _}) -> "not an atom"
+               end,
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        ?assertEqual({not_reported, [{closed, 1}]},
+                     shutdown_report([{classify_shutdown, Classify}], {closed, "by peer"})),
+        %% The classifier raises.
+        ?assertEqual({reported, []},
+                     shutdown_report([{classify_shutdown, Classify}], {other, x})),
+        %% The classifier returns a non-atom.
+        ?assertEqual({reported, []},
+                     shutdown_report([{classify_shutdown, Classify}], {bad, x})),
+        %% No classifier.
+        ?assertEqual({reported, []}, shutdown_report([], {closed, "by peer"})),
+        %% Set on a running supervisor.
+        ?assertEqual({not_reported, [{closed, 1}]},
+                     shutdown_report([], {closed, "by peer"},
+                                     [{classify_shutdown, Classify}]))
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+shutdown_report(Opts, Reason) ->
+    shutdown_report(Opts, Reason, []).
+
+shutdown_report(Opts, Reason, SetOpts) ->
+    Self = self(),
+    with_conn_sup([{max_connections, 1024} | Opts],
+                  fun(ConnSup) ->
+                          ok = esockd_connection_sup:set_options(ConnSup, SetOpts),
+                          {ok, ConnPid} = esockd_connection_sup:start_connection(ConnSup, ?MODULE, sock, []),
+                          MRef = monitor(process, ConnPid),
+                          ConnPid ! {shutdown, Reason},
+                          receive {'DOWN', MRef, process, ConnPid, _} -> ok end,
+                          %% The supervisor handles the 'EXIT' before this call.
+                          Counts = esockd_connection_sup:get_shutdown_count(ConnSup),
+                          Result = receive
+                                       {logged, ConnSup} -> reported
+                                   after 200 ->
+                                       not_reported
+                                   end,
+                          Self ! {?FUNCTION_NAME, {Result, Counts}}
+                  end),
+    receive {?FUNCTION_NAME, Result} -> Result end.
+
+t_classify_shutdown_bad_value(_) ->
+    process_flag(trap_exit, true),
+    ?assertEqual({error, {bad_classify_shutdown, foo}},
+                 esockd_connection_sup:start_link([{connection_mfargs, echo_server},
+                                                   {max_connections, 1024},
+                                                   {classify_shutdown, foo}])),
+    with_conn_sup([{max_connections, 1024}],
+                  fun(ConnSup) ->
+                          ?assertEqual({error, bad_classify_shutdown},
+                                       esockd_connection_sup:set_options(
+                                         ConnSup, [{classify_shutdown, fun() -> x end}])),
+                          ?assertEqual(undefined,
+                                       proplists:get_value(classify_shutdown,
+                                                           esockd_connection_sup:get_options(ConnSup)))
+                  end).
+
+%% logger handler callback
+log(#{level := error, meta := #{pid := Pid}}, #{config := #{pid := TestPid}}) ->
+    TestPid ! {logged, Pid};
+log(_Event, _Config) ->
+    ok.
+
 t_allow_deny(_) ->
     AccessRules = [{allow, "192.168.1.0/24"}],
     with_conn_sup([{access_rules, AccessRules}],

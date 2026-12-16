@@ -60,7 +60,10 @@
           max_connections :: pos_integer(),
           access_rules :: list(),
           shutdown :: shutdown(),
-          mfargs :: esockd:mfargs()
+          mfargs :: esockd:mfargs(),
+          %% Returns the counter name, an atom. Anything else, or an
+          %% exception, is reported at error level.
+          classify_shutdown :: undefined | fun((term()) -> term())
          }).
 
 -define(ERROR_MSG(Format, Args),
@@ -163,11 +166,17 @@ init(Opts0) ->
     RawRules = get_value(access_rules, Opts, [{allow, all}]),
     AccessRules = [esockd_access:compile(Rule) || Rule <- RawRules],
     MFA = get_value(connection_mfargs, Opts),
-    {ok, #state{curr_connections = #{},
-                max_connections  = MaxConns,
-                access_rules     = AccessRules,
-                shutdown         = Shutdown,
-                mfargs           = MFA}}.
+    case classify_shutdown(get_value(classify_shutdown, Opts)) of
+        {ok, Classify} ->
+            {ok, #state{curr_connections = #{},
+                        max_connections  = MaxConns,
+                        access_rules     = AccessRules,
+                        shutdown         = Shutdown,
+                        mfargs           = MFA,
+                        classify_shutdown = Classify}};
+        {error, Reason} ->
+            {stop, Reason}
+    end.
 
 handle_call({start_connection, _TransportMod, _Sock}, _From,
             State = #state{curr_connections = Conns, max_connections = MaxConns})
@@ -229,7 +238,8 @@ handle_call(get_options, _From, State) ->
         {shutdown, get_state_option(shutdown, State)},
         {max_connections, get_state_option(max_connections, State)},
         {access_rules, get_state_option(access_rules, State)},
-        {connection_mfargs, get_state_option(connection_mfargs, State)}
+        {connection_mfargs, get_state_option(connection_mfargs, State)},
+        {classify_shutdown, State#state.classify_shutdown}
     ],
     {reply, Options, State};
 
@@ -309,8 +319,18 @@ set_state_option({access_rules, Rules}, State) ->
     end;
 set_state_option({connection_mfargs, MFA}, State) ->
     State#state{mfargs = MFA};
+set_state_option({classify_shutdown, Classify}, State) ->
+    case classify_shutdown(Classify) of
+        {ok, Classify} -> State#state{classify_shutdown = Classify};
+        {error, _} -> {error, bad_classify_shutdown}
+    end;
 set_state_option(_, State) ->
     State.
+
+classify_shutdown(Classify) when Classify =:= undefined; is_function(Classify, 1) ->
+    {ok, Classify};
+classify_shutdown(Classify) ->
+    {error, {bad_classify_shutdown, Classify}}.
 
 set_state_options(Options, State) ->
     lists:foldl(fun
@@ -341,6 +361,20 @@ connection_crashed(Pid, {shutdown, {ssl_error, Reason}}, State) ->
 connection_crashed(Pid, {shutdown, #{shutdown_count := Key} = Reason}, State) when is_atom(Key) ->
     count_shutdown(Key),
     log(info, Key, maps:without([shutdown_count], Reason), Pid, State);
+connection_crashed(Pid, {shutdown, Reason}, State = #state{classify_shutdown = Classify})
+  when is_function(Classify, 1) ->
+    %% The listener names the reason. An atom is the counter name;
+    %% anything else, or an exception, is an unidentified shutdown.
+    %% The function runs in this process, so it must be fast.
+    try Classify(Reason) of
+        Class when is_atom(Class) ->
+            count_shutdown(Class);
+        _ ->
+            log(error, connection_shutdown, Reason, Pid, State)
+    catch
+        _:_ ->
+            log(error, connection_shutdown, Reason, Pid, State)
+    end;
 connection_crashed(Pid, {shutdown, Reason}, State) ->
     %% unidentified shutdown, cannot keep a counter of it,
     %% ideally we should try to add a 'shutdown_count' filed to the reason.
