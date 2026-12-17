@@ -111,6 +111,78 @@ shutdown_report(Opts, Reason, SetOpts) ->
                   end),
     receive {?FUNCTION_NAME, Result} -> Result end.
 
+%% When the listener closes, a connection can exit with a `{shutdown, Reason}'
+%% of its own, as a Cowboy connection does. The supervisor counts nothing
+%% then, but it must not report a reason that `classify_shutdown' names.
+%% It must still report the reasons that it cannot name. This holds for a
+%% connection that exits on the shutdown signal, and for one that exited
+%% before the supervisor started to close.
+t_classify_shutdown_on_close(_) ->
+    Classify = fun({stop, _}) -> stopped;
+                  ({bad, _}) -> "not an atom"
+               end,
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Opts = [{classify_shutdown, Classify}],
+        ?assertEqual(not_reported, close_report(Opts, on_signal, {stop, x})),
+        ?assertEqual(not_reported, close_report(Opts, exited, {stop, x})),
+        ?assertEqual(not_reported, close_report(Opts, exited, closed)),
+        %% The classifier raises, or returns a non-atom.
+        ?assertEqual(reported, close_report(Opts, on_signal, {other, x})),
+        ?assertEqual(reported, close_report(Opts, exited, {bad, x})),
+        %% No classifier.
+        ?assertEqual(reported, close_report([], on_signal, {stop, x})),
+        ?assertEqual(reported, close_report([], exited, {stop, x})),
+        %% Not a shutdown.
+        ?assertEqual(reported, close_report(Opts, exited, {crash, x}))
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+%% Start a connection, close the supervisor, and tell whether the
+%% supervisor reported an error.
+%% on_signal: the connection traps exits, and exits with `{shutdown, Reason}'
+%% when the supervisor stops it.
+%% exited: the connection exits with `{shutdown, Reason}', or with `Reason'
+%% when it is not a tuple of two, and the supervisor closes before it
+%% handles the 'EXIT'.
+close_report(Opts, When, Reason) ->
+    {ok, ConnSup} = esockd_connection_sup:start_link([{connection_mfargs, echo_server},
+                                                      {max_connections, 1024},
+                                                      {shutdown, 5000} | Opts]),
+    {ok, ConnPid} = esockd_connection_sup:start_connection(ConnSup, ?MODULE, sock, []),
+    MRef = monitor(process, ConnPid),
+    Exit = case Reason of
+               {_, _} -> {shutdown, Reason};
+               _ -> Reason
+           end,
+    case When of
+        on_signal ->
+            ConnPid ! {trap_exit, Exit, self()},
+            receive {trapping, ConnPid} -> ok end,
+            ok = esockd_connection_sup:stop(ConnSup);
+        exited ->
+            %% A suspended supervisor leaves the 'EXIT' in its queue,
+            %% but it still handles the stop request.
+            ok = sys:suspend(ConnSup),
+            ConnPid ! {exit, Exit},
+            receive {'DOWN', MRef, process, ConnPid, _} -> ok end,
+            wait_queued(ConnSup, {'EXIT', ConnPid, Exit}),
+            ok = esockd_connection_sup:stop(ConnSup)
+    end,
+    receive
+        {logged, ConnSup} -> reported
+    after 200 ->
+        not_reported
+    end.
+
+wait_queued(Pid, Msg) ->
+    {messages, Msgs} = process_info(Pid, messages),
+    case lists:member(Msg, Msgs) of
+        true -> ok;
+        false -> timer:sleep(1), wait_queued(Pid, Msg)
+    end.
+
 t_classify_shutdown_bad_value(_) ->
     process_flag(trap_exit, true),
     ?assertEqual({error, {bad_classify_shutdown, foo}},
@@ -183,7 +255,13 @@ peername(_Sock) -> {ok, {{127,0,0,1}, 3456}}.
 
 recv(_Sock, _Len) ->
     receive
-        {shutdown, Reason} -> {shutdown, Reason}
+        {shutdown, Reason} -> {shutdown, Reason};
+        {trap_exit, Exit, From} ->
+            %% Exit with `Exit' when the supervisor stops this connection.
+            process_flag(trap_exit, true),
+            From ! {trapping, self()},
+            receive {'EXIT', _, _} -> exit(Exit) end;
+        {exit, Exit} -> exit(Exit)
     after 100 ->
         {ok, <<"Hi">>}
     end.

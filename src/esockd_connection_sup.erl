@@ -345,79 +345,99 @@ raw({deny, CIDR = {_Start, _End, _Len}}) ->
 raw(Rule) ->
      Rule.
 
-connection_crashed(_Pid, normal, _State) ->
-    ok;
-connection_crashed(_Pid, shutdown, _State) ->
-    ok;
-connection_crashed(_Pid, killed, _State) ->
-    ok;
-connection_crashed(_Pid, Reason, _State) when is_atom(Reason) ->
-    count_shutdown(Reason);
-connection_crashed(_Pid, {shutdown, Reason}, _State) when is_atom(Reason) ->
-    count_shutdown(Reason);
-connection_crashed(Pid, {shutdown, {ssl_error, Reason}}, State) ->
-    count_shutdown(ssl_error),
-    log(info, ssl_error, Reason, Pid, State);
-connection_crashed(Pid, {shutdown, #{shutdown_count := Key} = Reason}, State) when is_atom(Key) ->
-    count_shutdown(Key),
-    log(info, Key, maps:without([shutdown_count], Reason), Pid, State);
-connection_crashed(Pid, {shutdown, Reason}, State = #state{classify_shutdown = Classify})
+connection_crashed(Pid, Reason, State) ->
+    case classify_exit(Reason, State) of
+        ignore ->
+            ok;
+        {count, Key} ->
+            count_shutdown(Key);
+        {count, Key, Info} ->
+            count_shutdown(Key),
+            log(info, Key, Info, Pid, State);
+        {error, Context} ->
+            log(error, Context, Reason, Pid, State)
+    end.
+
+%% How a connection exit is reported: not at all, as a shutdown count
+%% (with an info report of the details), or at error level.
+classify_exit(normal, _State) ->
+    ignore;
+classify_exit(shutdown, _State) ->
+    ignore;
+classify_exit(killed, _State) ->
+    ignore;
+classify_exit(Reason, _State) when is_atom(Reason) ->
+    {count, Reason};
+classify_exit({shutdown, Reason}, _State) when is_atom(Reason) ->
+    {count, Reason};
+classify_exit({shutdown, {ssl_error, Reason}}, _State) ->
+    {count, ssl_error, Reason};
+classify_exit({shutdown, #{shutdown_count := Key} = Reason}, _State) when is_atom(Key) ->
+    {count, Key, maps:without([shutdown_count], Reason)};
+classify_exit({shutdown, Reason}, #state{classify_shutdown = Classify})
   when is_function(Classify, 1) ->
     %% The listener names the reason. An atom is the counter name;
     %% anything else, or an exception, is an unidentified shutdown.
     %% The function runs in this process, so it must be fast.
     try Classify(Reason) of
         Class when is_atom(Class) ->
-            count_shutdown(Class);
+            {count, Class};
         _ ->
-            log(error, connection_shutdown, Reason, Pid, State)
+            {error, connection_shutdown}
     catch
         _:_ ->
-            log(error, connection_shutdown, Reason, Pid, State)
+            {error, connection_shutdown}
     end;
-connection_crashed(Pid, {shutdown, Reason}, State) ->
+classify_exit({shutdown, _Reason}, _State) ->
     %% unidentified shutdown, cannot keep a counter of it,
     %% ideally we should try to add a 'shutdown_count' filed to the reason.
-    log(error, connection_shutdown, Reason, Pid, State);
-connection_crashed(Pid, Reason, State) ->
+    {error, connection_shutdown};
+classify_exit(_Reason, _State) ->
     %% unexpected crash, probably deserve a fix
-    log(error, connection_crashed, Reason, Pid, State).
+    {error, connection_crashed}.
 
 count_shutdown(Reason) ->
     Key = {shutdown_count, Reason},
     put(Key, case get(Key) of undefined -> 1; Cnt -> Cnt+1 end).
 
 terminate_children(State = #state{curr_connections = Conns, shutdown = Shutdown}) ->
-    {Pids, EStack0} = monitor_children(Conns),
+    {Pids, EStack0} = monitor_children(Conns, State),
     Sz = sets:size(Pids),
     EStack = case Shutdown of
                  brutal_kill ->
                      sets:fold(fun(P, _) -> exit(P, kill) end, ok, Pids),
-                     wait_children(Shutdown, Pids, Sz, undefined, EStack0);
+                     wait_children(Shutdown, Pids, Sz, undefined, EStack0, State);
                  infinity ->
                      sets:fold(fun(P, _) -> exit(P, shutdown) end, ok, Pids),
-                     wait_children(Shutdown, Pids, Sz, undefined, EStack0);
+                     wait_children(Shutdown, Pids, Sz, undefined, EStack0, State);
                  Time when is_integer(Time) ->
                      sets:fold(fun(P, _) -> exit(P, shutdown) end, ok, Pids),
                      TRef = erlang:start_timer(Time, self(), kill),
-                     wait_children(Shutdown, Pids, Sz, TRef, EStack0)
+                     wait_children(Shutdown, Pids, Sz, TRef, EStack0, State)
              end,
     %% Unroll stacked errors and report them
     dict:fold(fun(Reason, Pid, _) ->
                   log(error, connection_shutdown_error, Reason, Pid, State)
               end, ok, EStack).
 
-monitor_children(Conns) ->
+monitor_children(Conns, State) ->
     lists:foldl(fun(P, {Pids, EStack}) ->
         case monitor_child(P) of
             ok ->
                 {sets:add_element(P, Pids), EStack};
-            {error, normal} ->
-                {Pids, EStack};
             {error, Reason} ->
-                {Pids, dict:append(Reason, P, EStack)}
+                {Pids, stack_exit(Reason, P, EStack, State)}
         end
     end, {sets:new(), dict:new()}, maps:keys(Conns)).
+
+%% Keep the exit reason of a connection to report when the close is done,
+%% unless it is a known one. A known reason is not counted: the counters
+%% end with this process.
+stack_exit(Reason, Pid, EStack, State) ->
+    case classify_exit(Reason, State) of
+        {error, _} -> dict:append(Reason, Pid, EStack);
+        _ -> EStack
+    end.
 
 %% Help function to shutdown/2 switches from link to monitor approach
 monitor_child(Pid) ->
@@ -446,9 +466,9 @@ monitor_child(Pid) ->
 	    ok
     end.
 
-wait_children(_Shutdown, _Pids, 0, undefined, EStack) ->
+wait_children(_Shutdown, _Pids, 0, undefined, EStack, _State) ->
     EStack;
-wait_children(_Shutdown, _Pids, 0, TRef, EStack) ->
+wait_children(_Shutdown, _Pids, 0, TRef, EStack, _State) ->
 	%% If the timer has expired before its cancellation, we must empty the
 	%% mail-box of the 'timeout'-message.
     _ = erlang:cancel_timer(TRef),
@@ -460,28 +480,28 @@ wait_children(_Shutdown, _Pids, 0, TRef, EStack) ->
     end;
 
 %%TODO: Copied from supervisor.erl, rewrite it later.
-wait_children(brutal_kill, Pids, Sz, TRef, EStack) ->
+wait_children(brutal_kill, Pids, Sz, TRef, EStack, State) ->
     receive
         {'DOWN', _MRef, process, Pid, killed} ->
-            wait_children(brutal_kill, sets:del_element(Pid, Pids), Sz-1, TRef, EStack);
+            wait_children(brutal_kill, sets:del_element(Pid, Pids), Sz-1, TRef, EStack, State);
 
         {'DOWN', _MRef, process, Pid, Reason} ->
             wait_children(brutal_kill, sets:del_element(Pid, Pids),
-                          Sz-1, TRef, dict:append(Reason, Pid, EStack))
+                          Sz-1, TRef, stack_exit(Reason, Pid, EStack, State), State)
     end;
 
-wait_children(Shutdown, Pids, Sz, TRef, EStack) ->
+wait_children(Shutdown, Pids, Sz, TRef, EStack, State) ->
     receive
-        {'DOWN', _MRef, process, Pid, shutdown} ->
-            wait_children(Shutdown, sets:del_element(Pid, Pids), Sz-1, TRef, EStack);
-        {'DOWN', _MRef, process, Pid, normal} ->
-            wait_children(Shutdown, sets:del_element(Pid, Pids), Sz-1, TRef, EStack);
+        {'DOWN', _MRef, process, Pid, killed} ->
+            %% Did not stop within the shutdown time.
+            wait_children(Shutdown, sets:del_element(Pid, Pids), Sz-1,
+                          TRef, dict:append(killed, Pid, EStack), State);
         {'DOWN', _MRef, process, Pid, Reason} ->
             wait_children(Shutdown, sets:del_element(Pid, Pids), Sz-1,
-                          TRef, dict:append(Reason, Pid, EStack));
+                          TRef, stack_exit(Reason, Pid, EStack, State), State);
         {timeout, TRef, kill} ->
             sets:fold(fun(P, _) -> exit(P, kill) end, ok, Pids),
-            wait_children(Shutdown, Pids, Sz-1, undefined, EStack)
+            wait_children(Shutdown, Pids, Sz-1, undefined, EStack, State)
     end.
 
 log(Level, Error, Reason, Pid, #state{mfargs = MFA}) ->
