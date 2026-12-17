@@ -90,6 +90,7 @@ Option:
                     | {access_event_handler, undefined | {function(), list()}}
                     | {access_rules, [esockd_access:rule()]}
                     | {shutdown, brutal_kill | infinity | pos_integer()}
+                    | {classify_shutdown, undefined | fun((term()) -> atom())}
                     | tune_buffer | {tune_buffer, boolean()}
                     | proxy_protocol | {proxy_protocol, boolean()}
                     | {proxy_protocol_timeout, timeout()}
@@ -115,6 +116,25 @@ Get/Set max connections:
 
     esockd:get_max_connections({echo, 5000}).
     esockd:set_max_connections({echo, 5000}, 100000).
+
+### Shutdown counts
+
+A connection that exits with `{shutdown, Reason}` is counted by reason, see
+`esockd:get_shutdown_count/1`. An atom `Reason` is its own counter name, and
+so are `{ssl_error, _}` (`ssl_error`) and a map with a `shutdown_count` key
+(its value). Any other `Reason` is reported at error level, unless the
+`classify_shutdown` option names it: the function gets `Reason` and returns the counter name, an
+atom. When it returns anything else or raises, the shutdown is reported at
+error level.
+
+    esockd:open(http, 8080, [{classify_shutdown, fun my_http:classify_shutdown/1}], MFArgs).
+
+The function runs in the connection supervisor of the listener, once for each
+such exit, so it must be fast and must not block. Give it as `fun M:F/1`, which
+keeps working after the module is reloaded. Each atom it returns is a counter
+for the life of the listener, so return a small, fixed set of names. Set it
+with `esockd:open/4` or `esockd:set_options/2`; another value than a fun of
+arity 1 or `undefined` is refused.
 
 ### Allow/Deny
 
