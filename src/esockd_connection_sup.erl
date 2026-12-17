@@ -168,11 +168,11 @@ init(Opts0) ->
     MFA = get_value(connection_mfargs, Opts),
     case classify_shutdown(get_value(classify_shutdown, Opts)) of
         {ok, Classify} ->
-            {ok, #state{curr_connections = #{},
-                        max_connections  = MaxConns,
-                        access_rules     = AccessRules,
-                        shutdown         = Shutdown,
-                        mfargs           = MFA,
+            {ok, #state{curr_connections  = #{},
+                        max_connections   = MaxConns,
+                        access_rules      = AccessRules,
+                        shutdown          = Shutdown,
+                        mfargs            = MFA,
                         classify_shutdown = Classify}};
         {error, Reason} ->
             {stop, Reason}
