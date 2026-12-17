@@ -367,6 +367,9 @@ classify_exit(shutdown, _State) ->
     ignore;
 classify_exit(killed, _State) ->
     ignore;
+classify_exit({shutdown, normal}, _State) ->
+    %% A Cowboy HTTP/1.1 connection that closes after its last request.
+    ignore;
 classify_exit(Reason, _State) when is_atom(Reason) ->
     {count, Reason};
 classify_exit({shutdown, Reason}, _State) when is_atom(Reason) ->

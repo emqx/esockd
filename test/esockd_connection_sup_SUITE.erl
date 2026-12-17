@@ -53,10 +53,14 @@ t_shutdown_connection_count(_) ->
                   fun(ConnSup) ->
                           Reason1 = {ssl_error, bar},
                           Reason2 = #{shutdown_count => foo, reason => bar},
+                          %% Not counted, the same as `normal'.
+                          Reason3 = normal,
                           Pid1 = StartThenShutdown(ConnSup, Reason1),
                           Pid2 = StartThenShutdown(ConnSup, Reason2),
+                          Pid3 = StartThenShutdown(ConnSup, Reason3),
                           WaitDown(Pid1, Reason1),
                           WaitDown(Pid2, Reason2),
+                          WaitDown(Pid3, Reason3),
                           Counts = esockd_connection_sup:get_shutdown_count(ConnSup),
                           ?assertEqual([{foo, 1}, {ssl_error, 1}], lists:sort(Counts))
                   end).
@@ -211,14 +215,17 @@ t_close_kills_stalled(_) ->
     end.
 
 %% A running supervisor reports an unidentified shutdown with the reason
-%% inside `{shutdown, _}', and a crash with its whole reason.
+%% inside `{shutdown, _}', and a crash with its whole reason. It does not
+%% report `{shutdown, normal}', which a Cowboy HTTP/1.1 connection exits
+%% with when it closes the connection after the last request.
 t_shutdown_report_reason(_) ->
     ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
     try
         ?assertEqual({connection_shutdown, {other, x}},
                      runtime_report({shutdown, {other, x}})),
         ?assertEqual({connection_crashed, {crash, x}},
-                     runtime_report({crash, x}))
+                     runtime_report({crash, x})),
+        ?assertEqual(not_reported, runtime_report({shutdown, normal}))
     after
         logger:remove_handler(?MODULE)
     end.
