@@ -354,12 +354,13 @@ connection_crashed(Pid, Reason, State) ->
         {count, Key, Info} ->
             count_shutdown(Key),
             log(info, Key, Info, Pid, State);
-        {error, Context} ->
-            log(error, Context, Reason, Pid, State)
+        {error, Context, Detail} ->
+            log(error, Context, Detail, Pid, State)
     end.
 
 %% How a connection exit is reported: not at all, as a shutdown count
-%% (with an info report of the details), or at error level.
+%% (with an info report of the details), or at error level (with the
+%% details to report).
 classify_exit(normal, _State) ->
     ignore;
 classify_exit(shutdown, _State) ->
@@ -383,18 +384,18 @@ classify_exit({shutdown, Reason}, #state{classify_shutdown = Classify})
         Class when is_atom(Class) ->
             {count, Class};
         _ ->
-            {error, connection_shutdown}
+            {error, connection_shutdown, Reason}
     catch
         _:_ ->
-            {error, connection_shutdown}
+            {error, connection_shutdown, Reason}
     end;
-classify_exit({shutdown, _Reason}, _State) ->
+classify_exit({shutdown, Reason}, _State) ->
     %% unidentified shutdown, cannot keep a counter of it,
     %% ideally we should try to add a 'shutdown_count' filed to the reason.
-    {error, connection_shutdown};
-classify_exit(_Reason, _State) ->
+    {error, connection_shutdown, Reason};
+classify_exit(Reason, _State) ->
     %% unexpected crash, probably deserve a fix
-    {error, connection_crashed}.
+    {error, connection_crashed, Reason}.
 
 count_shutdown(Reason) ->
     Key = {shutdown_count, Reason},
@@ -435,7 +436,7 @@ monitor_children(Conns, State) ->
 %% end with this process.
 stack_exit(Reason, Pid, EStack, State) ->
     case classify_exit(Reason, State) of
-        {error, _} -> dict:append(Reason, Pid, EStack);
+        {error, _, _} -> dict:append(Reason, Pid, EStack);
         _ -> EStack
     end.
 
@@ -500,8 +501,9 @@ wait_children(Shutdown, Pids, Sz, TRef, EStack, State) ->
             wait_children(Shutdown, sets:del_element(Pid, Pids), Sz-1,
                           TRef, stack_exit(Reason, Pid, EStack, State), State);
         {timeout, TRef, kill} ->
+            %% Not a 'DOWN': every child left still has one to come.
             sets:fold(fun(P, _) -> exit(P, kill) end, ok, Pids),
-            wait_children(Shutdown, Pids, Sz-1, undefined, EStack, State)
+            wait_children(Shutdown, Pids, Sz, undefined, EStack, State)
     end.
 
 log(Level, Error, Reason, Pid, #state{mfargs = MFA}) ->
