@@ -53,10 +53,14 @@ t_shutdown_connection_count(_) ->
                   fun(ConnSup) ->
                           Reason1 = {ssl_error, bar},
                           Reason2 = #{shutdown_count => foo, reason => bar},
+                          %% Not counted, the same as `normal'.
+                          Reason3 = normal,
                           Pid1 = StartThenShutdown(ConnSup, Reason1),
                           Pid2 = StartThenShutdown(ConnSup, Reason2),
+                          Pid3 = StartThenShutdown(ConnSup, Reason3),
                           WaitDown(Pid1, Reason1),
                           WaitDown(Pid2, Reason2),
+                          WaitDown(Pid3, Reason3),
                           Counts = esockd_connection_sup:get_shutdown_count(ConnSup),
                           ?assertEqual([{foo, 1}, {ssl_error, 1}], lists:sort(Counts))
                   end).
@@ -103,13 +107,149 @@ shutdown_report(Opts, Reason, SetOpts) ->
                           %% The supervisor handles the 'EXIT' before this call.
                           Counts = esockd_connection_sup:get_shutdown_count(ConnSup),
                           Result = receive
-                                       {logged, ConnSup} -> reported
+                                       {logged, ConnSup, _} -> reported
                                    after 200 ->
                                        not_reported
                                    end,
                           Self ! {?FUNCTION_NAME, {Result, Counts}}
                   end),
     receive {?FUNCTION_NAME, Result} -> Result end.
+
+%% When the listener closes, a connection can exit with a `{shutdown, Reason}'
+%% of its own, as a Cowboy connection does. The supervisor counts nothing
+%% then, but it must not report a reason that `classify_shutdown' names.
+%% It must still report the reasons that it cannot name. This holds for a
+%% connection that exits on the shutdown signal, and for one that exited
+%% before the supervisor started to close.
+t_classify_shutdown_on_close(_) ->
+    Classify = fun({stop, _}) -> stopped;
+                  ({bad, _}) -> "not an atom"
+               end,
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Opts = [{classify_shutdown, Classify}],
+        ?assertEqual(not_reported, close_report(Opts, on_signal, {shutdown, {stop, x}})),
+        ?assertEqual(not_reported, close_report(Opts, exited, {shutdown, {stop, x}})),
+        ?assertEqual(not_reported, close_report(Opts, exited, closed)),
+        %% The classifier raises, or returns a non-atom.
+        ?assertEqual(reported, close_report(Opts, on_signal, {shutdown, {other, x}})),
+        ?assertEqual(reported, close_report(Opts, exited, {shutdown, {bad, x}})),
+        %% No classifier.
+        ?assertEqual(reported, close_report([], on_signal, {shutdown, {stop, x}})),
+        ?assertEqual(reported, close_report([], exited, {shutdown, {stop, x}})),
+        %% Not a shutdown.
+        ?assertEqual(reported, close_report(Opts, on_signal, {crash, x})),
+        ?assertEqual(reported, close_report(Opts, exited, {crash, x}))
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+%% Start a connection, close the supervisor, and tell whether the
+%% supervisor reported an error.
+%% on_signal: the connection traps exits, and exits with `Exit' when the
+%% supervisor stops it.
+%% exited: the connection exits with `Exit', and the supervisor closes
+%% before it handles the 'EXIT'.
+close_report(Opts, When, Exit) ->
+    {ok, ConnSup} = esockd_connection_sup:start_link([{connection_mfargs, echo_server},
+                                                      {max_connections, 1024},
+                                                      {shutdown, 5000} | Opts]),
+    {ok, ConnPid} = esockd_connection_sup:start_connection(ConnSup, ?MODULE, sock, []),
+    MRef = monitor(process, ConnPid),
+    case When of
+        on_signal ->
+            ConnPid ! {trap_exit, Exit, self()},
+            receive {trapping, ConnPid} -> ok end,
+            ok = esockd_connection_sup:stop(ConnSup);
+        exited ->
+            %% A suspended supervisor leaves the 'EXIT' in its queue,
+            %% but it still handles the stop request.
+            ok = sys:suspend(ConnSup),
+            ConnPid ! {exit, Exit},
+            receive {'DOWN', MRef, process, ConnPid, _} -> ok end,
+            wait_queued(ConnSup, {'EXIT', ConnPid, Exit}),
+            ok = esockd_connection_sup:stop(ConnSup)
+    end,
+    receive
+        {logged, ConnSup, _} -> reported
+    after 200 ->
+        not_reported
+    end.
+
+wait_queued(Pid, Msg) ->
+    {messages, Msgs} = process_info(Pid, messages),
+    case lists:member(Msg, Msgs) of
+        true -> ok;
+        false -> timer:sleep(1), wait_queued(Pid, Msg)
+    end.
+
+%% A connection that does not stop within the shutdown time is killed,
+%% and reported once, with every killed connection.
+t_close_kills_stalled(_) ->
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        lists:foreach(
+          fun(N) ->
+                  {ok, ConnSup} = esockd_connection_sup:start_link([{connection_mfargs, echo_server},
+                                                                    {max_connections, 1024},
+                                                                    {shutdown, 100}]),
+                  Pids = [begin
+                              {ok, P} = esockd_connection_sup:start_connection(ConnSup, ?MODULE, sock, []),
+                              P ! {stall, self()},
+                              receive {stalled, P} -> P end
+                          end || _ <- lists:seq(1, N)],
+                  ok = esockd_connection_sup:stop(ConnSup),
+                  Report = receive {logged, ConnSup, R} -> R after 200 -> not_reported end,
+                  ?assertMatch([_ | _], Report, N),
+                  ?assertEqual({N, connection_shutdown_error, killed},
+                               {N, proplists:get_value(errorContext, Report),
+                                proplists:get_value(reason, Report)}),
+                  Offender = proplists:get_value(offender, Report),
+                  ?assertEqual({N, lists:sort(Pids)},
+                               {N, lists:sort(proplists:get_value(pid, Offender))}),
+                  ?assertEqual({N, nothing_else},
+                               {N, receive {logged, ConnSup, _} = M -> M after 0 -> nothing_else end})
+          end, [1, 3])
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+%% A running supervisor reports an unidentified shutdown with the reason
+%% inside `{shutdown, _}', and a crash with its whole reason. It does not
+%% report `{shutdown, normal}', which a Cowboy HTTP/1.1 connection exits
+%% with when it closes the connection after the last request.
+t_shutdown_report_reason(_) ->
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        ?assertEqual({connection_shutdown, {other, x}},
+                     runtime_report({shutdown, {other, x}})),
+        ?assertEqual({connection_crashed, {crash, x}},
+                     runtime_report({crash, x})),
+        ?assertEqual(not_reported, runtime_report({shutdown, normal}))
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+%% The error context and reason that a running supervisor reports when its
+%% connection exits with `Exit'.
+runtime_report(Exit) ->
+    {ok, ConnSup} = esockd_connection_sup:start_link([{connection_mfargs, echo_server},
+                                                      {max_connections, 1024}]),
+    {ok, ConnPid} = esockd_connection_sup:start_connection(ConnSup, ?MODULE, sock, []),
+    MRef = monitor(process, ConnPid),
+    ConnPid ! {exit, Exit},
+    receive {'DOWN', MRef, process, ConnPid, _} -> ok end,
+    %% The supervisor handles the 'EXIT' before this call.
+    _ = esockd_connection_sup:get_shutdown_count(ConnSup),
+    Result = receive
+                 {logged, ConnSup, Report} ->
+                     {proplists:get_value(errorContext, Report),
+                      proplists:get_value(reason, Report)}
+             after 200 ->
+                 not_reported
+             end,
+    ok = esockd_connection_sup:stop(ConnSup),
+    Result.
 
 t_classify_shutdown_bad_value(_) ->
     process_flag(trap_exit, true),
@@ -128,8 +268,11 @@ t_classify_shutdown_bad_value(_) ->
                   end).
 
 %% logger handler callback
+log(#{level := error, msg := {report, #{report := Report}}, meta := #{pid := Pid}},
+    #{config := #{pid := TestPid}}) ->
+    TestPid ! {logged, Pid, Report};
 log(#{level := error, meta := #{pid := Pid}}, #{config := #{pid := TestPid}}) ->
-    TestPid ! {logged, Pid};
+    TestPid ! {logged, Pid, undefined};
 log(_Event, _Config) ->
     ok.
 
@@ -183,7 +326,18 @@ peername(_Sock) -> {ok, {{127,0,0,1}, 3456}}.
 
 recv(_Sock, _Len) ->
     receive
-        {shutdown, Reason} -> {shutdown, Reason}
+        {shutdown, Reason} -> {shutdown, Reason};
+        {trap_exit, Exit, From} ->
+            %% Exit with `Exit' when the supervisor stops this connection.
+            process_flag(trap_exit, true),
+            From ! {trapping, self()},
+            receive {'EXIT', _, _} -> exit(Exit) end;
+        {exit, Exit} -> exit(Exit);
+        {stall, From} ->
+            %% Ignore the shutdown signal, until killed.
+            process_flag(trap_exit, true),
+            From ! {stalled, self()},
+            receive after infinity -> ok end
     after 100 ->
         {ok, <<"Hi">>}
     end.
