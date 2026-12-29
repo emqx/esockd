@@ -360,7 +360,7 @@ get_current_connections({Proto, ListenOn}) when is_atom(Proto) ->
     with_listener({Proto, ListenOn}, ?FUNCTION_NAME).
 
 %% @doc Get shutdown count
--spec(get_shutdown_count({atom(), listen_on()}) -> pos_integer()).
+-spec(get_shutdown_count({atom(), listen_on()}) -> [{atom(), integer()}]).
 get_shutdown_count({Proto, ListenOn}) when is_atom(Proto) ->
     with_listener({Proto, ListenOn}, ?FUNCTION_NAME).
 
